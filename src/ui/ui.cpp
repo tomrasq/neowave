@@ -144,12 +144,14 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->scroll_max = spec.scroll_max;
         widget->visible_ratio = spec.visible_ratio;
         widget->compact = spec.compact;
+        widget->vertical_slider = spec.vertical_slider;
         widget->precision = spec.precision;
         if (reset_value) {
             widget->value_bool = spec.value_bool;
             widget->value = spec.value;
             widget->text = spec.text;
             widget->cursor = spec.cursor;
+            widget->activation = spec.activation;
             widget->selected_item = spec.selected_item;
         }
         if (spec.on_change) widget->on_change = spec.on_change;
@@ -222,6 +224,25 @@ Widget &UI::slider(const char *id, const char *label, Rect r,
     spec.max_value = max_value;
     spec.value = initial;
     spec.compact = compact;
+    spec.precision = std::max(0, std::min(6, precision));
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, true);
+}
+
+Widget &UI::vslider(const char *id, const char *label, Rect r,
+                    float min_value, float max_value, float initial,
+                    std::function<void(Widget &)> on_change, int precision) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.label = label ? label : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::Slider;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.min_value = min_value;
+    spec.max_value = max_value;
+    spec.value = initial;
+    spec.vertical_slider = true;
     spec.precision = std::max(0, std::min(6, precision));
     spec.on_change = std::move(on_change);
     return add_or_update(spec, true);
@@ -341,6 +362,16 @@ void UI::set_text(const char *id, const std::string &text) {
     widget->cursor = std::min(widget->cursor, text.size());
 }
 
+void UI::set_list_scroll(const char *id, int scroll) {
+    Widget *widget = find(id);
+    if (widget) widget->list_scroll = std::max(0, scroll);
+}
+
+int UI::list_scroll(const char *id) const {
+    const Widget *widget = find(id);
+    return widget ? widget->list_scroll : 0;
+}
+
 void UI::set_radio_selected(const char *group, int selected) {
     const int group_index = find_group_index(group);
     if (group_index < 0) return;
@@ -370,7 +401,7 @@ void UI::end_layer() {
 
 bool UI::begin_popup(const char *id, Rect r, bool modal) {
     if (!id || !*id) return false;
-    if (!popup_open(id)) open_popup(id, r, modal);
+    open_popup(id, r, modal);
     begin_layer(UiLayer::Popup);
     current_popup_ = id;
     return true;
@@ -415,6 +446,10 @@ void UI::close_top_popup() {
     close_popup(popups_.back().id.c_str());
 }
 
+void UI::close_all_popups() {
+    while (!popups_.empty()) close_popup(popups_.back().id.c_str());
+}
+
 bool UI::popup_open(const char *id) const {
     return find_popup_index(id) >= 0;
 }
@@ -452,6 +487,8 @@ bool UI::key_event(UiKey key, int mods, bool press) {
         }
     }
 
+    if (any_modal_popup()) return false;
+
     for (const Shortcut &shortcut : shortcuts_) {
         if (shortcut.key == key && shortcut.mods == mods && shortcut.fn) {
             shortcut.fn();
@@ -474,9 +511,33 @@ bool UI::text_event(const char *text) {
         ++widget.cursor;
     }
     widget.changed = true;
+    widget.activation = 0;
     any_changed_ = true;
     if (widget.on_change) widget.on_change(widget);
     return true;
+}
+
+bool UI::wheel(float xoffset, float yoffset) {
+    (void)xoffset;
+    if (yoffset == 0.0f) return false;
+
+    for (std::size_t i = widgets_.size(); i-- > 0;) {
+        Widget &widget = widgets_[i];
+        if (widget.kind != WidgetKind::List || !widget_hittable(widget) ||
+            !contains(widget.rect, mouse_x_, mouse_y_)) {
+            continue;
+        }
+        const int visible_rows =
+            std::max(1, static_cast<int>(widget.rect.h / kListRowHeight));
+        const int max_scroll =
+            std::max(0, static_cast<int>(widget.items.size()) - visible_rows);
+        const int delta = yoffset > 0.0f ? 1 : -1;
+        const int next = std::max(0, std::min(max_scroll, widget.list_scroll + delta));
+        if (next == widget.list_scroll) return true;
+        widget.list_scroll = next;
+        return true;
+    }
+    return false;
 }
 
 void UI::inject_mouse(const UiInput &input) {
@@ -518,6 +579,7 @@ void UI::handle_text_key(Widget &widget, UiKey key, int mods) {
             widget.text.erase(widget.cursor - 1, 1);
             --widget.cursor;
             widget.changed = true;
+            widget.activation = 0;
             any_changed_ = true;
             if (widget.on_change) widget.on_change(widget);
         }
@@ -526,6 +588,7 @@ void UI::handle_text_key(Widget &widget, UiKey key, int mods) {
         if (widget.cursor < size) {
             widget.text.erase(widget.cursor, 1);
             widget.changed = true;
+            widget.activation = 0;
             any_changed_ = true;
             if (widget.on_change) widget.on_change(widget);
         }
@@ -544,6 +607,7 @@ void UI::handle_text_key(Widget &widget, UiKey key, int mods) {
         break;
     case UiKey::Enter:
         widget.changed = true;
+        widget.activation = 1;
         any_changed_ = true;
         if (widget.on_change) widget.on_change(widget);
         break;
@@ -589,10 +653,16 @@ int UI::hit_test(float x, float y) const {
     return best;
 }
 
-void UI::update_slider(Widget &widget, float mouse_x) {
+void UI::update_slider(Widget &widget, float mouse_x, float mouse_y) {
     if (widget.max_value <= widget.min_value) return;
-    const float span = widget.rect.w > 1.0f ? widget.rect.w : 1.0f;
-    float t = (mouse_x - widget.rect.x) / span;
+    float t = 0.0f;
+    if (widget.vertical_slider) {
+        const float span = widget.rect.h > 1.0f ? widget.rect.h : 1.0f;
+        t = 1.0f - (mouse_y - widget.rect.y) / span;
+    } else {
+        const float span = widget.rect.w > 1.0f ? widget.rect.w : 1.0f;
+        t = (mouse_x - widget.rect.x) / span;
+    }
     t = std::max(0.0f, std::min(1.0f, t));
 
     const float next = widget.min_value + t * (widget.max_value - widget.min_value);
@@ -677,6 +747,12 @@ void UI::process_events() {
         widgets_[i].hover = static_cast<int>(i) == hover_index;
     }
 
+    if (mouse_clicked_ && hover_index < 0 && !popups_.empty() &&
+        !any_modal_popup()) {
+        close_top_popup();
+        return;
+    }
+
     if (mouse_clicked_ && hover_index >= 0) {
         Widget &widget = widgets_[static_cast<std::size_t>(hover_index)];
         focused_ = hover_index;
@@ -688,14 +764,20 @@ void UI::process_events() {
         case WidgetKind::Slider:
         case WidgetKind::ScrollBar:
             captured_ = hover_index;
-            if (widget.kind == WidgetKind::Slider) update_slider(widget, mouse_x_);
-            else update_scrollbar(widget, mouse_x_, mouse_y_);
+            if (widget.kind == WidgetKind::Slider) {
+                update_slider(widget, mouse_x_, mouse_y_);
+            } else {
+                update_scrollbar(widget, mouse_x_, mouse_y_);
+            }
             break;
         case WidgetKind::List: {
             const int rows = static_cast<int>(widget.items.size());
-            const int row = rows > 0
-                ? static_cast<int>(std::floor((mouse_y_ - widget.rect.y) / kListRowHeight))
-                : -1;
+            const int visible =
+                static_cast<int>(widget.rect.h / kListRowHeight);
+            const int local_row = static_cast<int>(
+                std::floor((mouse_y_ - widget.rect.y) / kListRowHeight));
+            const int row = local_row >= 0 && local_row < visible
+                ? widget.list_scroll + local_row : -1;
             pressed_row_ = row >= 0 && row < rows ? row : -1;
             break;
         }
@@ -717,8 +799,9 @@ void UI::process_events() {
     } else if (mouse_down_ && captured_ >= 0 &&
                captured_ < static_cast<int>(widgets_.size())) {
         Widget &widget = widgets_[static_cast<std::size_t>(captured_)];
-        if (widget.kind == WidgetKind::Slider) update_slider(widget, mouse_x_);
-        else if (widget.kind == WidgetKind::ScrollBar) {
+        if (widget.kind == WidgetKind::Slider) {
+            update_slider(widget, mouse_x_, mouse_y_);
+        } else if (widget.kind == WidgetKind::ScrollBar) {
             update_scrollbar(widget, mouse_x_, mouse_y_);
         }
     }
@@ -845,48 +928,59 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
             ? std::max(0.0f, std::min(1.0f,
                 (widget.value - widget.min_value) / span)) : 0.0f;
 
-        if (widget.compact) {
-            renderer.rectf_rounded(r, kThemeButton, 1);
+        if (widget.vertical_slider) {
+            renderer.rectf_rounded(r, kThemeButton, kUiCornerRadius);
             bottom_shadow(renderer, r, focus_shadow);
-            const float text_y = r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f;
-            const float label_w = renderer.text_width(widget.label.c_str(), FontId::Small);
-            const float value_w = renderer.text_width(value_buf, FontId::Mono);
-            if (!widget.label.empty()) {
-                renderer.text(r.x + 4.0f, text_y, widget.label.c_str(),
-                              kThemeTextDim, FontId::Small);
-            }
-            if (r.w > label_w + value_w + 12.0f) {
-                renderer.text(r.x + r.w - value_w - 4.0f, text_y, value_buf,
-                              kThemeText, FontId::Mono);
-            }
-            const Rect track = rect(r.x + 4.0f, r.y + r.h - 5.0f,
-                                    std::max(1.0f, r.w - 8.0f), 3.0f);
-            renderer.rectf(track, kThemeBgMedium);
-            renderer.rectf(rect(track.x, track.y,
-                                std::max(0.0f, track.w * t), track.h),
+            const float thumb_h = std::min(10.0f, std::max(4.0f, r.h * 0.12f));
+            const float travel = std::max(0.0f, r.h - thumb_h);
+            const float thumb_y = r.y + (1.0f - t) * travel;
+            renderer.rectf(rect(r.x, thumb_y + thumb_h * 0.5f, r.w,
+                                std::max(0.0f, r.y + r.h - thumb_y -
+                                                thumb_h * 0.5f)),
                            kThemeSliderFill);
-            renderer.rectf(rect(track.x + track.w * t - 2.0f, track.y - 2.0f,
-                                4.0f, track.h + 4.0f), kThemeSliderThumb);
+            renderer.rectf(rect(r.x - 1.0f, thumb_y, r.w + 2.0f, thumb_h),
+                           kThemeSliderThumb);
+            if (r.w >= 18.0f) {
+                const float tw = renderer.text_width(value_buf, FontId::Small);
+                renderer.text(r.x + (r.w - tw) * 0.5f,
+                              r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f,
+                              value_buf, kThemeTextLight, FontId::Small);
+            } else {
+                const float tw = renderer.text_width(value_buf, FontId::Small);
+                renderer.text(r.x + (r.w - tw) * 0.5f, r.y - 14.0f,
+                              value_buf, kThemeTextLight, FontId::Small);
+            }
+            if (!widget.label.empty() && r.h > 40.0f) {
+                const float lw = renderer.text_width(widget.label.c_str(), FontId::Small);
+                renderer.text(r.x + (r.w - lw) * 0.5f, r.y + r.h + 2.0f,
+                              widget.label.c_str(), kThemeTextDim, FontId::Small);
+            }
             break;
         }
 
         renderer.rectf_rounded(r, kThemeButton, kUiCornerRadius);
         bottom_shadow(renderer, r, focus_shadow);
-        renderer.text(r.x + 8.0f, r.y + 5.0f, widget.label.c_str(),
-                      kThemeTextDim, FontId::Small);
-        const float vw = renderer.text_width(value_buf, FontId::Mono);
-        renderer.text(r.x + r.w - vw - 8.0f, r.y + 5.0f, value_buf,
-                      kThemeText, FontId::Mono);
+        const float text_y =
+            r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f;
+        const float label_w = renderer.text_width(widget.label.c_str(), FontId::Small);
+        if (!widget.label.empty() && r.w > label_w + 40.0f) {
+            renderer.text(r.x + 6.0f, text_y, widget.label.c_str(),
+                          kThemeTextDim, FontId::Small);
+        }
+        const float value_w = renderer.text_width(value_buf, FontId::Small);
+        renderer.text(r.x + r.w - value_w - 6.0f, text_y, value_buf,
+                      kThemeTextLight, FontId::Small);
 
-        const Rect track = rect(r.x + 8.0f, r.y + r.h - 13.0f,
-                                std::max(1.0f, r.w - 16.0f), 7.0f);
-        renderer.rectf_rounded(track, kThemeBgMedium, 1);
-        bottom_shadow(renderer, track, kThemeShadow);
-        renderer.rectf(rect(track.x + 1.0f, track.y + 1.0f,
-                            std::max(0.0f, (track.w - 2.0f) * t), track.h - 2.0f),
+        const float thumb_w = widget.compact ? 4.0f : 8.0f;
+        const float travel = std::max(0.0f, r.w - thumb_w);
+        const float thumb_x = r.x + t * travel;
+        const float track_h = widget.compact ? 3.0f : 7.0f;
+        const float track_y = r.y + r.h - track_h - (widget.compact ? 2.0f : 1.0f);
+        renderer.rectf(rect(r.x, track_y, r.w, track_h), kThemeBgMedium);
+        renderer.rectf(rect(r.x, track_y, std::max(0.0f, thumb_x - r.x), track_h),
                        kThemeSliderFill);
-        renderer.rectf(rect(track.x + track.w * t - 4.0f, track.y - 4.0f,
-                            8.0f, track.h + 8.0f), kThemeSliderThumb);
+        renderer.rectf(rect(thumb_x, track_y - 1.0f, thumb_w, track_h + 2.0f),
+                       kThemeSliderThumb);
         break;
     }
 
@@ -910,8 +1004,11 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         renderer.rectf_rounded(r, kThemeDropdownBg, kUiCornerRadius);
         bottom_shadow(renderer, r, kThemeShadow);
         const float row_h = kListRowHeight;
-        for (std::size_t i = 0; i < widget.items.size(); ++i) {
-            const float y = r.y + static_cast<float>(i) * row_h;
+        renderer.scissor(r);
+        for (std::size_t i = static_cast<std::size_t>(widget.list_scroll);
+             i < widget.items.size(); ++i) {
+            const float y = r.y + static_cast<float>(
+                static_cast<int>(i) - widget.list_scroll) * row_h;
             if (y + row_h > r.y + r.h) break;
             Color row_bg = rgba(0.0f, 0.0f, 0.0f, 0.0f);
             const int row = static_cast<int>(i);
@@ -925,6 +1022,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
             renderer.text(r.x + 8.0f, y + (row_h - renderer.text_height()) * 0.5f,
                           widget.items[i].c_str(), kThemeText, FontId::Small);
         }
+        renderer.clear_scissor();
         break;
     }
 

@@ -2,17 +2,21 @@
 
 #include <lilv/lilv.h>
 #include <lv2/atom/atom.h>
+#include <lv2/atom/forge.h>
 #include <lv2/atom/util.h>
 #include <lv2/core/lv2.h>
 #include <lv2/midi/midi.h>
+#include <lv2/patch/patch.h>
 #include <lv2/state/state.h>
 #include <lv2/urid/urid.h>
 #include <lv2/worker/worker.h>
 
 #include <algorithm>
 #include <memory>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 #include <limits>
 #include <string>
 #include <utility>
@@ -66,6 +70,9 @@ struct Urids {
     uint32_t atom_sequence = 0;
     uint32_t atom_chunk = 0;
     uint32_t midi_event = 0;
+    uint32_t patch_set = 0;
+    uint32_t patch_property = 0;
+    uint32_t patch_value = 0;
 } urids;
 
 bool ensure_host() {
@@ -79,7 +86,45 @@ bool ensure_host() {
         map_uri("http://lv2plug.in/ns/ext/atom#Sequence");
     urids.atom_chunk = map_uri("http://lv2plug.in/ns/ext/atom#Chunk");
     urids.midi_event = map_uri("http://lv2plug.in/ns/ext/midi#MidiEvent");
+    urids.patch_set = map_uri(LV2_PATCH__Set);
+    urids.patch_property = map_uri(LV2_PATCH__property);
+    urids.patch_value = map_uri(LV2_PATCH__value);
     return true;
+}
+
+std::string writable_property_uri(const LilvPlugin *plugin) {
+    if (!plugin || !world) return {};
+    LilvNode *patch_writable = lilv_new_uri(world, LV2_PATCH__writable);
+    if (!patch_writable) return {};
+
+    std::string result;
+    LilvNodes *properties = lilv_plugin_get_value(plugin, patch_writable);
+    if (properties) {
+        LILV_FOREACH(nodes, i, properties) {
+            const LilvNode *property = lilv_nodes_get(properties, i);
+            if (!property || !lilv_node_is_uri(property)) continue;
+            const char *uri = lilv_node_as_uri(property);
+            if (uri) {
+                result = uri;
+                break;
+            }
+        }
+        lilv_nodes_free(properties);
+    }
+    lilv_node_free(patch_writable);
+    return result;
+}
+
+void copy_local_path(const LilvPlugin *plugin, char *out, std::size_t size) {
+    out[0] = '\0';
+    if (!plugin) return;
+    const LilvNode *bundle = lilv_plugin_get_bundle_uri(plugin);
+    const char *uri = bundle ? lilv_node_as_uri(bundle) : nullptr;
+    if (!uri) return;
+    char *path = lilv_file_uri_parse(uri, nullptr);
+    if (!path) return;
+    std::snprintf(out, size, "%s", path);
+    lilv_free(path);
 }
 
 float control_default(const LilvPlugin *plugin, const LilvPort *port) {
@@ -95,14 +140,157 @@ float control_default(const LilvPlugin *plugin, const LilvPort *port) {
     return value;
 }
 
+void copy_node_text(const LilvNode *node, char *out, std::size_t size) {
+    out[0] = '\0';
+    if (!node || size == 0) return;
+    const char *text = lilv_node_as_string(node);
+    if (text) std::snprintf(out, size, "%s", text);
+}
+
+float port_number(const LilvNode *node, float fallback) {
+    if (!node) return fallback;
+    if (lilv_node_is_float(node)) return lilv_node_as_float(node);
+    if (lilv_node_is_int(node)) return static_cast<float>(lilv_node_as_int(node));
+    return fallback;
+}
+
+float control_start_value(const LilvNode *def, const LilvNode *min) {
+    if (def) return port_number(def, 0.0f);
+    return port_number(min, 0.0f);
+}
+
+void set_error(char *error, uint32_t size, const char *message) {
+    if (error && size > 0) std::snprintf(error, size, "%s", message);
+}
+
 } // namespace
+
+extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
+                                            char *error,
+                                            uint32_t error_size) {
+    if (out) *out = nullptr;
+    if (!ensure_host() || !plugins) {
+        set_error(error, error_size, "LV2 host unavailable");
+        return 0;
+    }
+    const uint32_t count = static_cast<uint32_t>(lilv_plugins_size(plugins));
+    if (count == 0 || !out) return 0;
+
+    NwFxPluginInfo *info = new NwFxPluginInfo[count]();
+    *out = info;
+    LilvNode *input_port = lilv_new_uri(world, LV2_CORE__InputPort);
+    LilvNode *output_port = lilv_new_uri(world, LV2_CORE__OutputPort);
+    LilvNode *audio_port = lilv_new_uri(world, LV2_CORE__AudioPort);
+    LilvNode *control_port = lilv_new_uri(world, LV2_CORE__ControlPort);
+    LilvNode *atom_port = lilv_new_uri(world, LV2_ATOM__AtomPort);
+    LilvNode *midi_event = lilv_new_uri(world, LV2_MIDI__MidiEvent);
+    LilvNode *trigger_prop = lilv_new_uri(world, "http://lv2plug.in/ns/lv2core#trigger");
+
+    uint32_t written = 0;
+    for (LilvIter *it = lilv_plugins_begin(plugins);
+         !lilv_plugins_is_end(plugins, it); it = lilv_plugins_next(plugins, it)) {
+        const LilvPlugin *plugin = lilv_plugins_get(plugins, it);
+        if (!plugin) continue;
+        NwFxPluginInfo &item = info[written];
+        copy_node_text(lilv_plugin_get_uri(plugin), item.uri, sizeof(item.uri));
+        copy_node_text(lilv_plugin_get_name(plugin), item.name, sizeof(item.name));
+        copy_node_text(lilv_plugin_get_author_name(plugin), item.author,
+                       sizeof(item.author));
+        copy_local_path(plugin, item.path, sizeof(item.path));
+        item.accepts_path = !writable_property_uri(plugin).empty();
+        if (item.uri[0] == '\0') continue;
+
+        uint32_t control_count = 0;
+        for (uint32_t p = 0; p < lilv_plugin_get_num_ports(plugin); ++p) {
+            const LilvPort *port = lilv_plugin_get_port_by_index(plugin, p);
+            if (!port) continue;
+            if (audio_port && output_port &&
+                lilv_port_is_a(plugin, port, audio_port) &&
+                lilv_port_is_a(plugin, port, output_port)) {
+                item.has_audio_output = true;
+            }
+            if (atom_port && input_port &&
+                lilv_port_is_a(plugin, port, atom_port) &&
+                lilv_port_is_a(plugin, port, input_port) && midi_event &&
+                lilv_port_supports_event(plugin, port, midi_event)) {
+                item.handles_midi = true;
+            }
+            if (control_port && input_port &&
+                lilv_port_is_a(plugin, port, control_port) &&
+                lilv_port_is_a(plugin, port, input_port)) {
+                ++control_count;
+            }
+        }
+        if (control_count > 0) {
+            item.controls = new NwFxControlInfo[control_count]();
+        }
+        item.control_count = control_count;
+
+        uint32_t control_index = 0;
+        for (uint32_t p = 0; p < lilv_plugin_get_num_ports(plugin) &&
+                              control_index < control_count; ++p) {
+            const LilvPort *port = lilv_plugin_get_port_by_index(plugin, p);
+            if (!port || !control_port || !input_port ||
+                !lilv_port_is_a(plugin, port, control_port) ||
+                !lilv_port_is_a(plugin, port, input_port)) {
+                continue;
+            }
+            NwFxControlInfo &control = item.controls[control_index++];
+            copy_node_text(lilv_port_get_symbol(plugin, port), control.symbol,
+                           sizeof(control.symbol));
+            copy_node_text(lilv_port_get_name(plugin, port), control.name,
+                           sizeof(control.name));
+            LilvNode *def = nullptr;
+            LilvNode *min = nullptr;
+            LilvNode *max = nullptr;
+            lilv_port_get_range(plugin, port, &def, &min, &max);
+            control.default_value = control_start_value(def, min);
+            control.min_value = port_number(min, 0.0f);
+            control.max_value = port_number(max, control.min_value + 1.0f);
+            if (control.max_value <= control.min_value) {
+                control.max_value = control.min_value + 1.0f;
+            }
+            control.is_trigger =
+                trigger_prop && lilv_port_has_property(plugin, port, trigger_prop);
+            if (def) lilv_node_free(def);
+            if (min) lilv_node_free(min);
+            if (max) lilv_node_free(max);
+        }
+        ++written;
+    }
+
+    lilv_node_free(input_port);
+    lilv_node_free(output_port);
+    lilv_node_free(audio_port);
+    lilv_node_free(control_port);
+    lilv_node_free(atom_port);
+    lilv_node_free(midi_event);
+    lilv_node_free(trigger_prop);
+    return written;
+}
+
+extern "C" void nw_fx_plugin_info_clear(NwFxPluginInfo *info, uint32_t count) {
+    if (!info) return;
+    for (uint32_t i = 0; i < count; ++i) delete[] info[i].controls;
+    delete[] info;
+}
+
+extern "C" bool nw_fx_library_path(NwFxPluginInfo *info, const char *path) {
+    if (!info || !path || !*path) return false;
+    struct stat st{};
+    if (::stat(path, &st) != 0) return false;
+    std::snprintf(info->path, sizeof(info->path), "%s", path);
+    return true;
+}
 
 struct NwFxRuntime {
     struct Plugin {
         LilvInstance *instance = nullptr;
         uint32_t atom_in_port = kNoPort;
         uint32_t atom_out_port = kNoPort;
+        uint32_t property_urid = 0;
         bool is_midi_target = false;
+        std::string atom_path;
         int audio_in[2] = {-1, -1};
         int audio_out[2] = {-1, -1};
         std::vector<uint32_t> control_ports;
@@ -128,7 +316,9 @@ struct NwFxRuntime {
             instance = other.instance;
             atom_in_port = other.atom_in_port;
             atom_out_port = other.atom_out_port;
+            property_urid = other.property_urid;
             is_midi_target = other.is_midi_target;
+            atom_path = std::move(other.atom_path);
             audio_in[0] = other.audio_in[0];
             audio_in[1] = other.audio_in[1];
             audio_out[0] = other.audio_out[0];
@@ -163,6 +353,32 @@ struct NwFxRuntime {
         sequence->body.pad = 0;
     }
 
+    bool append_path_atom(Plugin &plugin, uint32_t *offset) const {
+        if (!plugin.property_urid || plugin.atom_path.empty() || !offset) {
+            return false;
+        }
+
+        LV2_Atom_Forge forge;
+        lv2_atom_forge_init(&forge, &urid_map);
+        lv2_atom_forge_set_buffer(&forge, plugin.atom_in, kAtomInCapacity);
+        forge.offset = *offset;
+
+        if (!lv2_atom_forge_frame_time(&forge, 0)) return false;
+        LV2_Atom_Forge_Frame object;
+        if (!lv2_atom_forge_object(&forge, &object, 0, urids.patch_set)) {
+            return false;
+        }
+        lv2_atom_forge_key(&forge, urids.patch_property);
+        lv2_atom_forge_urid(&forge, plugin.property_urid);
+        lv2_atom_forge_key(&forge, urids.patch_value);
+        lv2_atom_forge_path(&forge, plugin.atom_path.c_str(),
+                            static_cast<uint32_t>(plugin.atom_path.size()));
+        lv2_atom_forge_pop(&forge, &object);
+
+        *offset = forge.offset;
+        return true;
+    }
+
     void write_atom(Plugin &plugin, const NwMidiEvent *events,
                     uint32_t count) const {
         clear_atom_in(plugin);
@@ -184,6 +400,7 @@ struct NwFxRuntime {
             std::memset(message + 3, 0, lv2_atom_pad_size(3) - 3);
             offset += event_size;
         }
+        append_path_atom(plugin, &offset);
         reinterpret_cast<LV2_Atom_Sequence *>(plugin.atom_in)->atom.size =
             offset - sizeof(LV2_Atom);
     }
@@ -223,6 +440,9 @@ extern "C" NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
 
         runtime->plugins.emplace_back();
         NwFxRuntime::Plugin &item = runtime->plugins.back();
+        item.atom_path = entry.atom_path ? entry.atom_path : "";
+        const std::string property = writable_property_uri(plugin);
+        if (!property.empty()) item.property_urid = map_uri(property.c_str());
         item.instance =
             lilv_plugin_instantiate(plugin, static_cast<double>(sample_rate),
                                     host_features);

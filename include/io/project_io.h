@@ -1,8 +1,10 @@
 #ifndef NW_IO_PROJECT_IO_H
 #define NW_IO_PROJECT_IO_H
 
+#include <cstddef>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #include "model/project.h"
 
@@ -26,6 +28,19 @@ bool save_project(const ProjectModel &project,
                   const std::string &name_or_path,
                   const SaveOptions &options = SaveOptions(),
                   std::string *error = nullptr);
+
+struct RecentProject {
+    std::string path;
+    std::string label;
+    std::time_t modified = 0;
+};
+
+void remember_project(const std::string &path);
+std::vector<RecentProject> recent_projects(std::size_t limit = 6);
+
+bool export_mixdown(const ProjectModel &project,
+                    const std::string &name_or_path,
+                    std::string *error = nullptr);
 
 } // namespace nw
 

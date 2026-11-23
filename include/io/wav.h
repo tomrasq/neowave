@@ -8,6 +8,9 @@
 
 namespace nw {
 
+struct ProjectModel;
+struct ClipModel;
+
 struct WavBuffer {
     std::vector<float> samples;
     int channels = 0;
@@ -35,6 +38,13 @@ bool write_wav_float(const std::string &path,
 
 bool split_stereo(const WavBuffer &source, std::vector<float> *left,
                   std::vector<float> *right, std::string *error = nullptr);
+
+/* Converts any WAV to mono at `target_rate`, generates peaks, and allocates a
+ * stable clip id from `project`. The clip is not inserted into the project. */
+bool build_wav_import_clip(const WavBuffer &source, int target_rate,
+                           double start_time, const std::string &source_name,
+                           ProjectModel *project, ClipModel *out,
+                           std::string *error = nullptr);
 
 } // namespace nw
 

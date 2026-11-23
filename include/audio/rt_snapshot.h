@@ -84,6 +84,7 @@ typedef struct NwRtProject {
     double loop_right_seconds;
 
     float master_volume;
+    NwRtFxChain master_fx;
 
     const NwRtTrack *tracks;
     uint32_t track_count;

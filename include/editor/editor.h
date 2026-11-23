@@ -114,9 +114,20 @@ struct SetTempoEdit {
     double after = DEFAULT_TEMPO;
 };
 
+struct InsertTrack {
+    std::size_t index = 0;
+    TrackModel track;
+};
+
+struct RemoveTrack {
+    std::size_t index = 0;
+    TrackModel track;
+};
+
 using EditCommand = std::variant<SetClipGeometry, SetClipNotes, InsertClip,
                                  RemoveClip, SetTrackMixEdit, SetMasterMixEdit,
-                                 SetLoopEdit, SetTempoEdit>;
+                                 SetLoopEdit, SetTempoEdit, InsertTrack,
+                                 RemoveTrack>;
 
 struct EditBatch {
     std::string label;
@@ -185,6 +196,10 @@ public:
     EditFlags bounce_selected_midi_clip(uint32_t sample_rate,
                                         std::string *error = nullptr);
     EditFlags set_track_mix(StableId track_id, const TrackMix &after);
+    EditFlags add_clip(StableId track_id, const ClipModel &clip,
+                       std::string *error = nullptr);
+    EditFlags add_track(const TrackModel &track);
+    EditFlags remove_track(StableId track_id, std::string *error = nullptr);
     EditFlags set_master_mix(const MasterMix &after);
     EditFlags set_loop(const LoopRegion &after);
     EditFlags set_tempo(double after);
@@ -216,6 +231,8 @@ private:
     void revert_command(const EditCommand &command);
     void insert_clip(const InsertClip &edit);
     void erase_clip(const RemoveClip &edit);
+    void insert_track(const InsertTrack &edit);
+    void erase_track(StableId track_id);
 
     ProjectModel *project_ = nullptr;
     EditorSelection selection_;

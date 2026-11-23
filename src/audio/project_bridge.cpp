@@ -36,6 +36,8 @@ void AudioBridge::clear() {
     fx_cache_.clear();
 }
 
+void AudioBridge::clear_fx_cache() { fx_cache_.clear(); }
+
 void AudioBridge::detach() {
     unpublish();
     clear();
@@ -71,6 +73,67 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
     owner->notes.reserve(note_count);
     owner->pcm.reserve(pcm_count);
 
+    auto build_fx_runtime = [&](const std::vector<FxEntry> &chain,
+                                uint64_t cache_key) {
+        /* LV2 instances are stateful, so keep them alive across publishes whose
+         * enabled chain is unchanged. Old owners retire them only after the
+         * audio thread has completed a later generation. */
+        std::string signature;
+        for (const FxEntry &fx : chain) {
+            if (!fx.enabled || fx.plugin_uri.empty()) continue;
+            signature += std::to_string(fx.id) + ':' + fx.plugin_uri + ':' +
+                         fx.atom_path;
+            for (const FxPort &port : fx.ports) {
+                signature += '|' + port.symbol + '=' +
+                             std::to_string(port.value);
+            }
+            signature += ';';
+        }
+
+        std::vector<NwFxSpec> specs;
+        std::vector<std::vector<std::string>> symbols;
+        std::vector<std::vector<const char *>> symbol_ptrs;
+        std::vector<std::vector<float>> values;
+        specs.reserve(chain.size());
+        symbols.reserve(chain.size());
+        symbol_ptrs.reserve(chain.size());
+        values.reserve(chain.size());
+        for (const FxEntry &fx : chain) {
+            if (!fx.enabled || fx.plugin_uri.empty()) continue;
+            symbols.emplace_back();
+            symbol_ptrs.emplace_back();
+            values.emplace_back();
+            for (const FxPort &port : fx.ports) {
+                symbols.back().push_back(port.symbol);
+                values.back().push_back(static_cast<float>(port.value));
+            }
+            for (const std::string &symbol : symbols.back()) {
+                symbol_ptrs.back().push_back(symbol.c_str());
+            }
+            NwFxSpec spec{};
+            spec.id = fx.id;
+            spec.plugin_uri = fx.plugin_uri.c_str();
+            spec.port_symbols = symbol_ptrs.back().data();
+            spec.port_values = values.back().data();
+            spec.port_count = static_cast<uint32_t>(fx.ports.size());
+            spec.atom_path = fx.atom_path.c_str();
+            specs.push_back(spec);
+        }
+
+        FxCacheEntry &cached = fx_cache_[cache_key];
+        if (!cached.runtime || cached.signature != signature) {
+            NwFxChainSpec fx_chain{specs.empty() ? nullptr : specs.data(),
+                                   static_cast<uint32_t>(specs.size())};
+            cached.runtime = std::shared_ptr<NwFxRuntime>(
+                nw_fx_runtime_create(&fx_chain, rate), nw_fx_runtime_destroy);
+            cached.signature = signature;
+        }
+        if (cached.runtime) {
+            owner->fx_runtimes.push_back(cached.runtime);
+        }
+        return cached.runtime;
+    };
+
     std::size_t clip_base = 0;
     for (const TrackModel &track : project.tracks) {
         NwRtTrack rt_track{};
@@ -82,63 +145,13 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
         rt_track.solo = track.solo;
         rt_track.clip_count = static_cast<uint32_t>(track.clips.size());
 
-        /* LV2 instances are stateful, so keep them alive across publishes whose
-         * enabled chain is unchanged. Old owners retire them only after the
-         * audio thread has completed a later generation. */
-        std::string fx_signature;
-        for (const FxEntry &fx : track.fx_chain) {
-            if (!fx.enabled || fx.plugin_uri.empty()) continue;
-            fx_signature += std::to_string(fx.id) + ':' + fx.plugin_uri;
-            for (const FxPort &port : fx.ports) {
-                fx_signature += '|' + port.symbol + '=' +
-                                std::to_string(port.value);
-            }
-            fx_signature += ';';
-        }
-
-        std::vector<NwFxSpec> fx_specs;
-        std::vector<std::vector<std::string>> fx_symbols;
-        std::vector<std::vector<const char *>> fx_symbol_ptrs;
-        std::vector<std::vector<float>> fx_values;
-        fx_specs.reserve(track.fx_chain.size());
-        fx_symbols.reserve(track.fx_chain.size());
-        fx_symbol_ptrs.reserve(track.fx_chain.size());
-        fx_values.reserve(track.fx_chain.size());
-        for (const FxEntry &fx : track.fx_chain) {
-            if (!fx.enabled || fx.plugin_uri.empty()) continue;
-            fx_symbols.emplace_back();
-            fx_symbol_ptrs.emplace_back();
-            fx_values.emplace_back();
-            for (const FxPort &port : fx.ports) {
-                fx_symbols.back().push_back(port.symbol);
-                fx_values.back().push_back(static_cast<float>(port.value));
-            }
-            for (const std::string &symbol : fx_symbols.back()) {
-                fx_symbol_ptrs.back().push_back(symbol.c_str());
-            }
-            NwFxSpec spec{};
-            spec.id = fx.id;
-            spec.plugin_uri = fx.plugin_uri.c_str();
-            spec.port_symbols = fx_symbol_ptrs.back().data();
-            spec.port_values = fx_values.back().data();
-            spec.port_count = static_cast<uint32_t>(fx.ports.size());
-            fx_specs.push_back(spec);
-        }
-
-        FxCacheEntry &cached = fx_cache_[track.id];
-        if (!cached.runtime || cached.signature != fx_signature) {
-            NwFxChainSpec chain{fx_specs.empty() ? nullptr : fx_specs.data(),
-                                static_cast<uint32_t>(fx_specs.size())};
-            cached.runtime = std::shared_ptr<NwFxRuntime>(
-                nw_fx_runtime_create(&chain, rate), nw_fx_runtime_destroy);
-            cached.signature = fx_signature;
-        }
-        if (cached.runtime) {
-            owner->fx_runtimes.push_back(cached.runtime);
-            rt_track.fx.runtime = cached.runtime.get();
+        const std::shared_ptr<NwFxRuntime> fx_runtime =
+            build_fx_runtime(track.fx_chain, track.id);
+        if (fx_runtime) {
+            rt_track.fx.runtime = fx_runtime.get();
             rt_track.fx.process = &nw_fx_runtime_process;
             rt_track.fx.handles_midi =
-                nw_fx_runtime_handles_midi(cached.runtime.get()) != 0;
+                nw_fx_runtime_handles_midi(fx_runtime.get()) != 0;
         }
 
         for (const ClipModel &clip : track.clips) {
@@ -191,6 +204,15 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
         rt_track.clips = owner->clips.data() + clip_base;
         clip_base += track.clips.size();
         owner->tracks.push_back(rt_track);
+    }
+
+    const std::shared_ptr<NwFxRuntime> master_fx =
+        build_fx_runtime(project.master.fx_chain, kInvalidStableId);
+    if (master_fx) {
+        owner->project.master_fx.runtime = master_fx.get();
+        owner->project.master_fx.process = &nw_fx_runtime_process;
+        owner->project.master_fx.handles_midi =
+            nw_fx_runtime_handles_midi(master_fx.get()) != 0;
     }
 
     NwRtProject &snapshot = owner->project;

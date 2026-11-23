@@ -4,6 +4,8 @@
 #include "io/wav.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -261,6 +263,21 @@ JsonValue project_to_json(const ProjectModel &project) {
     return root;
 }
 
+std::vector<std::string> &session_recent_projects() {
+    static std::vector<std::string> projects;
+    return projects;
+}
+
+std::time_t folder_mtime(const fs::path &folder) {
+    std::error_code ec;
+    const auto stamp = fs::last_write_time(folder / "project.json", ec);
+    if (ec) return 0;
+    const auto seconds =
+        std::chrono::time_point_cast<std::chrono::seconds>(stamp);
+    return static_cast<std::time_t>(
+        seconds.time_since_epoch().count());
+}
+
 bool write_clip_wav(const fs::path &folder, const ClipModel &clip,
                     const std::string &filename) {
     if (!clip.has_audio_data()) return true;
@@ -487,6 +504,144 @@ bool save_project(const ProjectModel &project, const std::string &name_or_path,
         return false;
     }
     return true;
+}
+
+void remember_project(const std::string &path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    std::string canonical = path;
+    if (fs::exists(path, ec)) {
+        const fs::path resolved = fs::canonical(path, ec);
+        if (!ec) canonical = resolved.string();
+    }
+
+    std::vector<std::string> &projects = session_recent_projects();
+    projects.erase(std::remove(projects.begin(), projects.end(), canonical),
+                   projects.end());
+    projects.insert(projects.begin(), canonical);
+    if (projects.size() > 16) projects.resize(16);
+}
+
+std::vector<RecentProject> recent_projects(std::size_t limit) {
+    std::vector<RecentProject> result;
+    auto add = [&](const fs::path &folder) {
+        std::error_code ec;
+        if (!fs::is_directory(folder, ec) ||
+            !fs::exists(folder / "project.json", ec)) {
+            return;
+        }
+        const std::string path_string = folder.string();
+        if (std::any_of(result.begin(), result.end(),
+                        [&](const RecentProject &item) {
+                            return item.path == path_string;
+                        })) {
+            return;
+        }
+        RecentProject item;
+        item.path = path_string;
+        item.label = project_label(folder);
+        item.modified = folder_mtime(folder);
+        result.push_back(std::move(item));
+    };
+
+    std::vector<fs::path> scan_roots;
+    for (const std::string &path : session_recent_projects()) {
+        add(path);
+        scan_roots.push_back(fs::path(path).parent_path());
+    }
+    scan_roots.push_back(fs::current_path());
+
+    for (const fs::path &root : scan_roots) {
+        std::error_code ec;
+        if (root.empty() || !fs::is_directory(root, ec)) continue;
+        for (const auto &entry : fs::directory_iterator(root, ec)) {
+            if (!entry.is_directory()) continue;
+            const std::string name = entry.path().filename().string();
+            if (ends_with(name, ".nw")) add(entry.path());
+        }
+        if (ec) break;
+    }
+
+    std::sort(result.begin(), result.end(),
+              [](const RecentProject &a, const RecentProject &b) {
+                  if (a.modified != b.modified) return a.modified > b.modified;
+                  return a.label < b.label;
+              });
+    if (result.size() > limit) result.resize(limit);
+    return result;
+}
+
+bool export_mixdown(const ProjectModel &project,
+                    const std::string &name_or_path,
+                    std::string *error) {
+    if (name_or_path.empty()) {
+        if (error) *error = "empty export path";
+        return false;
+    }
+
+    const int rate = DEFAULT_SAMPLE_RATE;
+    std::int64_t max_frame = 0;
+    for (const TrackModel &track : project.tracks) {
+        for (const ClipModel &clip : track.clips) {
+            const std::int64_t start = clip.start_samples(rate);
+            std::int64_t length = clip.active_length;
+            if (length <= 0) {
+                length = seconds_to_samples(clip.duration, rate);
+            }
+            if (start >= 0 && length > 0) {
+                max_frame = std::max(max_frame, start + length);
+            }
+        }
+    }
+    if (max_frame <= 0) {
+        if (error) *error = "project has no audio to export";
+        return false;
+    }
+
+    std::vector<float> interleaved(
+        static_cast<std::size_t>(max_frame) * 2U, 0.0f);
+    const float master = project.master.volume;
+    const float left_gain = project.master.pan > 0.0f
+        ? 1.0f - project.master.pan : 1.0f;
+    const float right_gain = project.master.pan < 0.0f
+        ? 1.0f + project.master.pan : 1.0f;
+
+    for (const TrackModel &track : project.tracks) {
+        if (track.muted) continue;
+        for (const ClipModel &clip : track.clips) {
+            if (clip.kind != ClipKind::Audio || !clip.has_audio_data()) continue;
+            const std::int64_t start = clip.start_samples(rate);
+            const std::int64_t offset = seconds_to_samples(clip.offset, rate);
+            std::int64_t length = clip.active_length;
+            if (length <= 0) {
+                length = seconds_to_samples(clip.duration, rate);
+            }
+            const float track_gain = track.volume;
+            const float tl = track_gain * track.vol_l * master * left_gain;
+            const float tr = track_gain * track.vol_r * master * right_gain;
+            for (std::int64_t f = 0; f < length; ++f) {
+                const std::int64_t timeline = start + f;
+                if (timeline < 0 || timeline >= max_frame) continue;
+                const std::int64_t source = offset + f;
+                if (source < 0 ||
+                    static_cast<std::size_t>(source) >= clip.audio_left.size()) {
+                    continue;
+                }
+                const std::size_t index = static_cast<std::size_t>(source);
+                const std::size_t out = static_cast<std::size_t>(timeline) * 2U;
+                const float sample_l = clip.audio_left[index];
+                const float sample_r =
+                    clip.stereo && index < clip.audio_right.size()
+                        ? clip.audio_right[index] : sample_l;
+                interleaved[out] += sample_l * tl;
+                interleaved[out + 1U] += sample_r * tr;
+            }
+        }
+    }
+
+    std::string path = name_or_path;
+    if (!ends_with(path, ".wav")) path += ".wav";
+    return write_wav_float(path, interleaved, 2, rate, error);
 }
 
 } // namespace nw

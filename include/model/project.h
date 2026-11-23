@@ -125,6 +125,7 @@ struct MasterModel {
     float vol_r = 1.0f;
     float pan = 0.0f;
     std::vector<FxEntry> fx_chain;
+    int selected_fx_index = -1;
 };
 
 struct LoopRegion {
