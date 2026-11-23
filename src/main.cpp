@@ -5,9 +5,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <string>
 
 #include "audio/engine.h"
+#include "audio/project_bridge.h"
+#include "io/project_io.h"
 #include "model/arrangement.h"
+#include "model/project.h"
 #include "render/fbo_cache.h"
 #include "render/renderer.h"
 #include "ui/layout.h"
@@ -21,6 +26,8 @@ using namespace nw;
 struct App {
     GLFWwindow *window = nullptr;
     NwAudioEngine *audio = nullptr;
+    ProjectModel project;
+    std::unique_ptr<AudioBridge> bridge;
 
     Renderer renderer;
     FboCache fbo;
@@ -35,6 +42,37 @@ struct App {
     bool prev_mouse_down = false;
     bool static_dirty = true;
 };
+
+ProjectModel make_demo_project() {
+    ProjectModel project;
+    project.tempo = 120.0;
+
+    TrackModel track;
+    track.id = project.allocate_id();
+    track.name = "DEMO";
+
+    ClipModel clip;
+    clip.id = project.allocate_id();
+    clip.kind = ClipKind::Audio;
+    clip.start_time = 0.0;
+    clip.offset = 0.0;
+    clip.duration = 2.0;
+    clip.active_length = DEFAULT_SAMPLE_RATE * 2;
+    clip.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    clip.audio_channels = 1;
+    clip.audio_left.resize(static_cast<std::size_t>(clip.active_length));
+
+    for (std::size_t i = 0; i < clip.audio_left.size(); ++i) {
+        const double phase = 2.0 * 3.141592653589793 *
+                             (220.0 * static_cast<double>(i) /
+                              static_cast<double>(DEFAULT_SAMPLE_RATE));
+        clip.audio_left[i] = static_cast<float>(0.2 * std::sin(phase));
+    }
+
+    track.clips.push_back(clip);
+    project.tracks.push_back(track);
+    return project;
+}
 
 App *app_from_window(GLFWwindow *window) {
     return static_cast<App *>(glfwGetWindowUserPointer(window));
@@ -154,9 +192,6 @@ void rebuild_static_layer(App &app) {
 } // namespace
 
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
-
     glfwSetErrorCallback(error_callback);
     if (glfwInit() != GLFW_TRUE) {
         std::fprintf(stderr, "Failed to initialize GLFW\n");
@@ -184,6 +219,26 @@ int main(int argc, char **argv) {
         glfwDestroyWindow(window);
         glfwTerminate();
         return EXIT_FAILURE;
+    }
+
+    if (argc > 1) {
+        std::string error;
+        if (load_project(argv[1], &app.project, &error)) {
+            std::printf("Loaded project: %s\n", argv[1]);
+        } else {
+            std::fprintf(stderr, "Could not load %s: %s\n", argv[1],
+                         error.c_str());
+            app.project = make_demo_project();
+        }
+    } else {
+        app.project = make_demo_project();
+    }
+
+    app.bridge = std::make_unique<AudioBridge>(app.audio);
+    std::string publish_error;
+    if (!app.bridge->publish(app.project, &publish_error)) {
+        std::fprintf(stderr, "Could not publish audio snapshot: %s\n",
+                     publish_error.c_str());
     }
 
     glfwMakeContextCurrent(window);
@@ -229,6 +284,7 @@ int main(int argc, char **argv) {
         if (dt > 0.1) dt = 0.1;
 
         nw_audio_update(app.audio, dt);
+        if (app.bridge) app.bridge->reclaim();
 
         int window_width = 0;
         int window_height = 0;
@@ -292,7 +348,9 @@ int main(int argc, char **argv) {
         app.prev_mouse_down = mouse_down;
     }
 
+    if (app.bridge) app.bridge->unpublish();
     nw_audio_destroy(app.audio);
+    app.bridge.reset();
     app.fbo.destroy();
     glfwDestroyWindow(window);
     glfwTerminate();
