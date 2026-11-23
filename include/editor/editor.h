@@ -182,6 +182,8 @@ public:
     EditFlags delete_selected();
     EditFlags duplicate_selected();
     EditFlags split_selected_at(double time);
+    EditFlags bounce_selected_midi_clip(uint32_t sample_rate,
+                                        std::string *error = nullptr);
     EditFlags set_track_mix(StableId track_id, const TrackMix &after);
     EditFlags set_master_mix(const MasterMix &after);
     EditFlags set_loop(const LoopRegion &after);

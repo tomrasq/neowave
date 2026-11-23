@@ -319,6 +319,18 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
         case GLFW_KEY_G:
             if (!ctrl) editor.snap().enabled = !editor.snap().enabled;
             return;
+        case GLFW_KEY_B:
+            if (!ctrl) {
+                cancel_active_gestures(*app);
+                std::string error;
+                const EditFlags flags = editor.bounce_selected_midi_clip(
+                    nw_audio_sample_rate(app->audio), &error);
+                if (!error.empty()) {
+                    std::fprintf(stderr, "Bounce failed: %s\n", error.c_str());
+                }
+                apply_edit_flags(*app, flags);
+            }
+            return;
         default:
             break;
         }

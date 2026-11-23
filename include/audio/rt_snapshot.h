@@ -21,6 +21,13 @@ typedef struct NwRtMidiNote {
     int32_t velocity;
 } NwRtMidiNote;
 
+/* Immutable snapshot of one clip's MIDI notes. Pointer targets stay valid
+ * until the owning generation is retired by the UI. */
+typedef struct NwRtMidiSnapshot {
+    const NwRtMidiNote *notes;
+    uint32_t note_count;
+} NwRtMidiSnapshot;
+
 typedef struct NwRtClip {
     uint64_t id;
     int32_t kind;
@@ -34,9 +41,22 @@ typedef struct NwRtClip {
     const float *left;
     const float *right;
 
-    const NwRtMidiNote *notes;
-    uint32_t note_count;
+    NwRtMidiSnapshot midi;
 } NwRtClip;
+
+struct NwFxRuntime;
+struct NwMidiEvent;
+
+typedef void (*NwFxProcessFn)(struct NwFxRuntime *runtime, float *left,
+                              float *right, uint32_t frames,
+                              const struct NwMidiEvent *events,
+                              uint32_t event_count);
+
+typedef struct NwRtFxChain {
+    struct NwFxRuntime *runtime;
+    NwFxProcessFn process;
+    bool handles_midi;
+} NwRtFxChain;
 
 typedef struct NwRtTrack {
     uint64_t id;
@@ -48,6 +68,7 @@ typedef struct NwRtTrack {
 
     const NwRtClip *clips;
     uint32_t clip_count;
+    NwRtFxChain fx;
 } NwRtTrack;
 
 typedef struct NwRtProject {

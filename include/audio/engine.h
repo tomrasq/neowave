@@ -25,6 +25,11 @@ void nw_audio_destroy(NwAudioEngine *engine);
 
 bool nw_audio_using_jack(const NwAudioEngine *engine);
 
+/* Effective render sample rate (JACK rate when connected, else the published
+ * snapshot or the default). Headless tests can override it with the setter. */
+uint32_t nw_audio_sample_rate(const NwAudioEngine *engine);
+void nw_audio_set_sample_rate(NwAudioEngine *engine, uint32_t rate);
+
 /* UI thread -> audio thread. Lock-free SPSC ring; returns false when full. */
 bool nw_audio_enqueue_command(NwAudioEngine *engine,
                               const NwAudioCommand *command);

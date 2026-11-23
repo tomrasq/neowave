@@ -2,6 +2,9 @@ CXX ?= g++
 CC ?= gcc
 
 CPPFLAGS ?= -Iinclude
+LV2_CFLAGS := -I/usr/include/lilv-0 -I/usr/include/lv2
+LV2_LIBS := -llilv-0 -lserd-0 -lsord-0 -lsratom-0 -lzix-0
+CPPFLAGS += $(LV2_CFLAGS)
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wpedantic
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic
 LDFLAGS ?= -Wl,-rpath-link,/usr/lib64:/lib
@@ -22,6 +25,7 @@ DUMP_TARGET := project-dump
 TEST_TARGET := phase1-tests
 PHASE2_TEST_TARGET := phase2-tests
 PHASE3_TEST_TARGET := phase3-tests
+PHASE4_TEST_TARGET := phase4-tests
 
 COMMON_CPP_SOURCES := \
 	src/core/json.cpp \
@@ -30,10 +34,13 @@ COMMON_CPP_SOURCES := \
 	src/io/project_io.cpp
 
 ENGINE_C_SOURCES := \
-	src/audio/engine.c
+	src/audio/engine.c \
+	src/audio/midi_core.c
 
 ENGINE_CPP_SOURCES := \
-	src/audio/project_bridge.cpp
+	src/audio/project_bridge.cpp \
+	src/audio/fx_runtime.cpp \
+	src/audio/midi_bounce.cpp
 
 EDITOR_SOURCES := \
 	src/editor/editor.cpp
@@ -48,10 +55,11 @@ APP_CPP_SOURCES := \
 	src/model/arrangement.cpp
 
 C_SOURCES := \
-	src/audio/engine.c
+	src/audio/engine.c \
+	src/audio/midi_core.c
 
 APP_OBJECTS := $(APP_CPP_SOURCES:.cpp=.o) $(C_SOURCES:.c=.o) \
-	src/audio/project_bridge.o $(EDITOR_SOURCES:.cpp=.o)
+	$(ENGINE_CPP_SOURCES:.cpp=.o) $(EDITOR_SOURCES:.cpp=.o)
 COMMON_OBJECTS := $(COMMON_CPP_SOURCES:.cpp=.o)
 OBJECTS := $(APP_OBJECTS) $(COMMON_OBJECTS)
 DUMP_OBJECTS := tools/project_dump.o $(COMMON_OBJECTS)
@@ -60,10 +68,14 @@ PHASE2_TEST_OBJECTS := tests/phase2_tests.o \
 	$(ENGINE_C_SOURCES:.c=.o) $(ENGINE_CPP_SOURCES:.cpp=.o) \
 	$(COMMON_OBJECTS)
 PHASE3_TEST_OBJECTS := tests/phase3_tests.o $(EDITOR_SOURCES:.cpp=.o) \
+	$(ENGINE_C_SOURCES:.c=.o) $(ENGINE_CPP_SOURCES:.cpp=.o) \
+	$(COMMON_OBJECTS)
+PHASE4_TEST_OBJECTS := tests/phase4_tests.o $(EDITOR_SOURCES:.cpp=.o) \
+	$(ENGINE_C_SOURCES:.c=.o) $(ENGINE_CPP_SOURCES:.cpp=.o) \
 	$(COMMON_OBJECTS)
 
 ALL_OBJECTS := $(OBJECTS) tools/project_dump.o tests/phase1_tests.o \
-	tests/phase2_tests.o tests/phase3_tests.o
+	tests/phase2_tests.o tests/phase3_tests.o tests/phase4_tests.o
 DEPS := $(ALL_OBJECTS:.o=.d)
 DEPFLAGS := -MMD -MP
 
@@ -72,10 +84,10 @@ DEPFLAGS := -MMD -MP
 
 -include $(DEPS)
 
-all: $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET)
+all: $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET)
 
 $(TARGET): $(OBJECTS)
-	$(CXX) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) $(JACK_LIBS)
+	$(CXX) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) $(JACK_LIBS) $(LV2_LIBS)
 
 $(DUMP_TARGET): $(DUMP_OBJECTS)
 	$(CXX) -o $@ $(DUMP_OBJECTS)
@@ -84,10 +96,13 @@ $(TEST_TARGET): $(TEST_OBJECTS)
 	$(CXX) -o $@ $(TEST_OBJECTS)
 
 $(PHASE2_TEST_TARGET): $(PHASE2_TEST_OBJECTS)
-	$(CXX) $(LDFLAGS) -o $@ $(PHASE2_TEST_OBJECTS) $(JACK_LIBS)
+	$(CXX) $(LDFLAGS) -o $@ $(PHASE2_TEST_OBJECTS) $(JACK_LIBS) $(LV2_LIBS)
 
 $(PHASE3_TEST_TARGET): $(PHASE3_TEST_OBJECTS)
-	$(CXX) $(LDFLAGS) -o $@ $(PHASE3_TEST_OBJECTS)
+	$(CXX) $(LDFLAGS) -o $@ $(PHASE3_TEST_OBJECTS) $(JACK_LIBS) $(LV2_LIBS)
+
+$(PHASE4_TEST_TARGET): $(PHASE4_TEST_OBJECTS)
+	$(CXX) $(LDFLAGS) -o $@ $(PHASE4_TEST_OBJECTS) $(JACK_LIBS) $(LV2_LIBS)
 
 %.o: %.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
@@ -98,15 +113,16 @@ $(PHASE3_TEST_TARGET): $(PHASE3_TEST_OBJECTS)
 run: $(TARGET)
 	./$(TARGET)
 
-test: $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET)
+test: $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET)
 	./$(TEST_TARGET)
 	./$(PHASE2_TEST_TARGET)
 	./$(PHASE3_TEST_TARGET)
+	./$(PHASE4_TEST_TARGET)
 
 clean:
 	rm -f $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) \
-		$(PHASE3_TEST_TARGET) $(OBJECTS) $(COMMON_OBJECTS) \
-		$(ENGINE_C_SOURCES:.c=.o) $(ENGINE_CPP_SOURCES:.cpp=.o) \
-		$(EDITOR_SOURCES:.cpp=.o) tools/project_dump.o \
-		tests/phase1_tests.o tests/phase2_tests.o tests/phase3_tests.o \
-		$(DEPS)
+		$(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET) $(OBJECTS) \
+		$(COMMON_OBJECTS) $(ENGINE_C_SOURCES:.c=.o) \
+		$(ENGINE_CPP_SOURCES:.cpp=.o) $(EDITOR_SOURCES:.cpp=.o) \
+		tools/project_dump.o tests/phase1_tests.o tests/phase2_tests.o \
+		tests/phase3_tests.o tests/phase4_tests.o $(DEPS)

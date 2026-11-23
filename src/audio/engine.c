@@ -1,5 +1,7 @@
 #include "audio/engine.h"
 
+#include "audio/midi_core.h"
+
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -14,15 +16,6 @@
 #define NW_AUDIO_COMMAND_CAPACITY 256u
 #define NW_AUDIO_MAX_RENDER_FRAMES 8192u
 #define NW_AUDIO_MAX_TRACKS 24u
-#define NW_AUDIO_MAX_MIDI_EVENTS 1024u
-
-typedef struct NwAudioEvent {
-    uint32_t frame;
-    uint8_t status;
-    uint8_t pitch;
-    uint8_t velocity;
-    uint8_t order;
-} NwAudioEvent;
 
 typedef struct NwTrackMixOverride {
     uint64_t id;
@@ -57,15 +50,16 @@ struct NwAudioEngine {
     _Atomic int master_override_valid;
 
     NwTrackMixOverride mix_overrides[NW_AUDIO_MAX_TRACKS];
-    uint16_t held_counts[NW_AUDIO_MAX_TRACKS][128];
+    NwMidiHeld held[NW_AUDIO_MAX_TRACKS];
     bool midi_reset_pending;
+    bool fx_panic_pending;
 
     NwMidiEventSink midi_sink;
     void *midi_user;
 
     float track_l[NW_AUDIO_MAX_RENDER_FRAMES];
     float track_r[NW_AUDIO_MAX_RENDER_FRAMES];
-    NwAudioEvent events[NW_AUDIO_MAX_MIDI_EVENTS];
+    NwMidiBatch batch;
 
     float manual_left[NW_AUDIO_MAX_RENDER_FRAMES];
     float manual_right[NW_AUDIO_MAX_RENDER_FRAMES];
@@ -106,13 +100,6 @@ static int64_t seconds_to_frames(double seconds, uint32_t rate) {
     return (int64_t)(seconds * (double)rate + 0.5);
 }
 
-static int64_t ticks_to_samples(int64_t ticks, double tempo, uint32_t rate) {
-    if (tempo <= 0.0) return 0;
-    const double seconds = (double)ticks * 60.0 /
-                           ((double)NW_AUDIO_MIDI_PPQ * tempo);
-    return (int64_t)(seconds * (double)rate + 0.5);
-}
-
 static bool command_dequeue(NwAudioEngine *engine, NwAudioCommand *out) {
     const uint32_t head = atomic_load_explicit(&engine->command_head,
                                                memory_order_relaxed);
@@ -126,7 +113,9 @@ static bool command_dequeue(NwAudioEngine *engine, NwAudioCommand *out) {
 }
 
 static void reset_held_voices(NwAudioEngine *engine) {
-    memset(engine->held_counts, 0, sizeof(engine->held_counts));
+    for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
+        nw_midi_held_reset(&engine->held[i]);
+    }
 }
 
 static NwTrackMixOverride *mix_override(NwAudioEngine *engine, uint64_t id) {
@@ -176,6 +165,13 @@ static void process_commands(NwAudioEngine *engine) {
             engine->midi_reset_pending = true;
             break;
         }
+        case NW_AUDIO_CMD_SET_SAMPLE_RATE:
+            if (command.payload.sample_rate.rate != 0) {
+                atomic_store_explicit(&engine->sample_rate,
+                                      command.payload.sample_rate.rate,
+                                      memory_order_relaxed);
+            }
+            break;
         case NW_AUDIO_CMD_SET_TEMPO:
             if (command.payload.tempo.tempo > 0.0) {
                 atomic_store_explicit(&engine->tempo,
@@ -258,60 +254,29 @@ static void publish_status(NwAudioEngine *engine, const NwRtProject *project,
                           memory_order_release);
 }
 
-static void emit_event(NwAudioEngine *engine, uint32_t frame, uint8_t status,
-                       uint8_t pitch, uint8_t velocity, uint8_t order,
-                       uint32_t frame_offset, NwAudioEvent *events,
-                       uint32_t *count) {
-    (void)engine;
-    if (*count >= NW_AUDIO_MAX_MIDI_EVENTS) return;
-    NwAudioEvent *event = &events[(*count)++];
-    uint64_t absolute = (uint64_t)frame + frame_offset;
-    if (absolute > UINT32_MAX) absolute = UINT32_MAX;
-    event->frame = (uint32_t)absolute;
-    event->status = status;
-    event->pitch = pitch;
-    event->velocity = velocity;
-    event->order = order;
-}
-
-static void dispatch_events(NwAudioEngine *engine, NwAudioEvent *events,
-                            uint32_t count) {
-    if (!engine->midi_sink) return;
-
-    for (uint32_t i = 1; i < count; ++i) {
-        const NwAudioEvent value = events[i];
-        int32_t j = (int32_t)i - 1;
-        while (j >= 0) {
-            const NwAudioEvent previous = events[(uint32_t)j];
-            const bool after = previous.frame > value.frame ||
-                               (previous.frame == value.frame &&
-                                previous.order > value.order) ||
-                               (previous.frame == value.frame &&
-                                previous.order == value.order &&
-                                previous.pitch > value.pitch);
-            if (!after) break;
-            events[(uint32_t)(j + 1)] = previous;
-            --j;
+static void dispatch_to_sink(NwAudioEngine *engine, NwMidiBatch *batch) {
+    nw_midi_batch_sort(batch);
+    if (engine->midi_sink) {
+        for (uint32_t i = 0; i < batch->count; ++i) {
+            const NwMidiEvent *event = &batch->events[i];
+            engine->midi_sink(engine->midi_user, event->frame, event->status,
+                              event->pitch, event->velocity);
         }
-        events[(uint32_t)(j + 1)] = value;
-    }
-
-    for (uint32_t i = 0; i < count; ++i) {
-        engine->midi_sink(engine->midi_user, events[i].frame,
-                          events[i].status, events[i].pitch,
-                          events[i].velocity);
     }
 }
 
-static void emit_panic(NwAudioEngine *engine, uint32_t frame,
-                       uint32_t frame_offset, NwAudioEvent *events,
-                       uint32_t *count) {
-    emit_event(engine, frame, 0xb0, 123, 0, 2, frame_offset, events, count);
-    emit_event(engine, frame, 0xb0, 120, 0, 2, frame_offset, events, count);
-    for (uint16_t pitch = 0; pitch < 128; ++pitch) {
-        emit_event(engine, frame, 0x80, (uint8_t)pitch, 0, 1,
-                   frame_offset, events, count);
-    }
+static void dispatch_batch(NwAudioEngine *engine) {
+    dispatch_to_sink(engine, &engine->batch);
+    engine->batch.count = 0;
+}
+
+static void panic_and_dispatch(NwAudioEngine *engine, uint32_t frame) {
+    nw_midi_emit_panic(&engine->batch, frame);
+    dispatch_batch(engine);
+    reset_held_voices(engine);
+    /* Instruments consume the panic in their next block; raw sink listeners
+     * have already received it above. */
+    engine->fx_panic_pending = true;
 }
 
 static float clip_fade(int64_t position, int64_t active_length,
@@ -337,51 +302,14 @@ static float clip_fade(int64_t position, int64_t active_length,
 static void collect_midi_events(NwAudioEngine *engine, uint32_t track_index,
                                 const NwRtClip *clip, int64_t range_start,
                                 uint32_t frames, double tempo, uint32_t rate,
-                                uint32_t frame_offset, NwAudioEvent *events,
-                                uint32_t *count) {
-    const int64_t block_end = range_start + frames;
-    const int64_t clip_start = clip->start_sample;
-    const int64_t clip_end = clip_start + clip->active_length;
-    uint16_t *held = engine->held_counts[track_index];
-
-    for (uint32_t i = 0; i < clip->note_count; ++i) {
-        const NwRtMidiNote *note = &clip->notes[i];
-        if (note->pitch < 0 || note->pitch > 127) continue;
-
-        int64_t on = clip_start +
-                     ticks_to_samples(note->start_tick, tempo, rate) -
-                     clip->offset_samples;
-        int64_t off = on + ticks_to_samples(note->length_tick, tempo, rate);
-        if (on < clip_start) on = clip_start;
-        if (off > clip_end) off = clip_end;
-        if (off <= on) continue;
-        if (off <= range_start || on >= block_end) continue;
-
-        const uint8_t pitch = (uint8_t)note->pitch;
-        const uint8_t velocity = note->velocity > 0 && note->velocity <= 127
-                                     ? (uint8_t)note->velocity
-                                     : 100;
-
-        if (on >= range_start && on < block_end) {
-            uint32_t frame = (uint32_t)(on - range_start);
-            if (frame >= frames) frame = frames - 1;
-            emit_event(engine, frame, 0x90, pitch, velocity, 0,
-                       frame_offset, events, count);
-            if (held[pitch] < UINT16_MAX) ++held[pitch];
-        } else if (held[pitch] == 0) {
-            emit_event(engine, 0, 0x90, pitch, velocity, 0,
-                       frame_offset, events, count);
-            held[pitch] = 1;
-        }
-
-        if (off > range_start && off <= block_end) {
-            uint32_t frame = (uint32_t)(off - range_start);
-            if (frame >= frames) frame = frames - 1;
-            emit_event(engine, frame, 0x80, pitch, 0, 1,
-                       frame_offset, events, count);
-            if (held[pitch] > 0) --held[pitch];
-        }
-    }
+                                uint32_t event_offset, NwMidiBatch *batch) {
+    NwMidiClipView view;
+    view.start_sample = clip->start_sample;
+    view.offset_samples = clip->offset_samples;
+    view.active_length = clip->active_length;
+    view.midi = clip->midi;
+    nw_midi_collect(&view, range_start, frames, tempo, rate,
+                    &engine->held[track_index], event_offset, batch);
 }
 
 static void apply_mix_override(const NwAudioEngine *engine,
@@ -435,11 +363,12 @@ static bool any_solo_active(const NwAudioEngine *engine,
 
 static void render_range(NwAudioEngine *engine, const NwRtProject *project,
                          int64_t range_start, uint32_t frames,
-                         uint32_t frame_offset, float *left, float *right) {
+                         uint32_t buffer_offset, uint32_t event_offset,
+                         float *left, float *right) {
     const uint32_t rate = effective_rate(engine, project);
     const double tempo = effective_tempo(engine, project);
     const bool any_solo = any_solo_active(engine, project);
-    uint32_t event_count = 0;
+    const bool inject_panic = engine->fx_panic_pending;
 
     for (uint32_t t = 0; t < project->track_count && t < NW_AUDIO_MAX_TRACKS; ++t) {
         const NwRtTrack *track = &project->tracks[t];
@@ -455,6 +384,9 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
         memset(engine->track_l, 0, sizeof(float) * frames);
         memset(engine->track_r, 0, sizeof(float) * frames);
 
+        NwMidiBatch notes;
+        nw_midi_batch_clear(&notes);
+
         for (uint32_t c = 0; c < track->clip_count; ++c) {
             const NwRtClip *clip = &track->clips[c];
             if (clip->active_length <= 0) continue;
@@ -468,8 +400,8 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
 
             if (clip->kind == NW_RT_CLIP_MIDI) {
                 collect_midi_events(engine, t, clip, range_start, frames,
-                                    tempo, rate, frame_offset,
-                                    engine->events, &event_count);
+                                    tempo, rate, event_offset + buffer_offset,
+                                    &notes);
                 continue;
             }
 
@@ -493,27 +425,63 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
             }
         }
 
+        dispatch_to_sink(engine, &notes);
+
+        if (track->fx.process) {
+            /* MIDI events are timestamped relative to the whole
+             * nw_audio_render() call for external sinks, but plugin run()
+             * expects frames inside this 8192-frame block. */
+            const uint32_t last_frame = frames - 1;
+            NwMidiBatch fx_events;
+            nw_midi_batch_clear(&fx_events);
+            if (inject_panic && track->fx.handles_midi) {
+                nw_midi_emit_panic(
+                    &fx_events,
+                    buffer_offset < last_frame ? buffer_offset : last_frame);
+            }
+            for (uint32_t i = 0; i < notes.count; ++i) {
+                uint32_t local = notes.events[i].frame >= event_offset
+                                     ? notes.events[i].frame - event_offset
+                                     : 0;
+                if (local > last_frame) local = last_frame;
+                nw_midi_batch_add(&fx_events, local, notes.events[i].status,
+                                  notes.events[i].pitch,
+                                  notes.events[i].velocity,
+                                  notes.events[i].order);
+            }
+            nw_midi_batch_sort(&fx_events);
+            track->fx.process(track->fx.runtime, engine->track_l,
+                              engine->track_r, frames, fx_events.events,
+                              fx_events.count);
+        }
+
         for (uint32_t f = 0; f < frames; ++f) {
-            left[f + frame_offset] += engine->track_l[f] * volume * vol_l;
-            right[f + frame_offset] += engine->track_r[f] * volume * vol_r;
+            left[f + buffer_offset] += engine->track_l[f] * volume * vol_l;
+            right[f + buffer_offset] += engine->track_r[f] * volume * vol_r;
         }
     }
 
+    if (inject_panic) engine->fx_panic_pending = false;
+
     const float master = effective_master(engine, project);
     for (uint32_t f = 0; f < frames; ++f) {
-        left[f + frame_offset] *= master;
-        right[f + frame_offset] *= master;
+        left[f + buffer_offset] *= master;
+        right[f + buffer_offset] *= master;
     }
 
-    dispatch_events(engine, engine->events, event_count);
+    dispatch_batch(engine);
 }
+
+static void render_impl(NwAudioEngine *engine, float *left, float *right,
+                        uint32_t frames, uint32_t event_offset);
 
 void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
                      uint32_t frames) {
     if (!engine) return;
 
     /* Fixed scratch arrays keep the callback allocation-free. Extremely large
-     * buffers are handled as a sequence of bounded chunks. */
+     * buffers are handled as a sequence of bounded chunks. Event frames stay
+     * relative to the original callback via event_offset. */
     if (left && right && frames > NW_AUDIO_MAX_RENDER_FRAMES) {
         uint32_t offset = 0;
         while (offset < frames) {
@@ -521,12 +489,17 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
                 frames - offset > NW_AUDIO_MAX_RENDER_FRAMES
                     ? NW_AUDIO_MAX_RENDER_FRAMES
                     : frames - offset;
-            nw_audio_render(engine, left + offset, right + offset, chunk);
+            render_impl(engine, left + offset, right + offset, chunk, offset);
             offset += chunk;
         }
         return;
     }
 
+    render_impl(engine, left, right, frames, 0);
+}
+
+static void render_impl(NwAudioEngine *engine, float *left, float *right,
+                        uint32_t frames, uint32_t event_offset) {
     process_commands(engine);
 
     const NwRtProject *project = current_project(engine);
@@ -544,10 +517,8 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
     /* Panic even while stopped: a flush/seek command must clear held notes in
      * the sink immediately instead of lingering until the next play. */
     if (engine->midi_reset_pending) {
-        uint32_t panic_count = 0;
-        emit_panic(engine, 0, 0, engine->events, &panic_count);
-        dispatch_events(engine, engine->events, panic_count);
-        reset_held_voices(engine);
+        nw_midi_batch_clear(&engine->batch);
+        panic_and_dispatch(engine, event_offset);
         engine->midi_reset_pending = false;
     }
 
@@ -573,10 +544,8 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
                 loop_right = seconds_to_frames(project->loop_right_seconds, rate);
                 if (position >= (uint64_t)loop_right) {
                     position = (uint64_t)loop_left;
-                    uint32_t panic_count = 0;
-                    emit_panic(engine, done, 0, engine->events, &panic_count);
-                    dispatch_events(engine, engine->events, panic_count);
-                    reset_held_voices(engine);
+                    nw_midi_batch_clear(&engine->batch);
+                    panic_and_dispatch(engine, done + event_offset);
                 }
                 if (loop_right > loop_left &&
                     position + segment > (uint64_t)loop_right) {
@@ -587,18 +556,16 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
 
             if (segment > 0) {
                 render_range(engine, project, (int64_t)position, segment,
-                             done, left, right);
+                             done, event_offset, left, right);
                 position += segment;
                 done += segment;
             }
 
             if (wrapped) {
                 position = (uint64_t)loop_left;
-                uint32_t panic_count = 0;
-                emit_panic(engine, done < frames ? done : frames - 1, 0,
-                           engine->events, &panic_count);
-                dispatch_events(engine, engine->events, panic_count);
-                reset_held_voices(engine);
+                nw_midi_batch_clear(&engine->batch);
+                const uint32_t local = done < frames ? done : frames - 1;
+                panic_and_dispatch(engine, local + event_offset);
             }
         }
 
@@ -724,6 +691,18 @@ void nw_audio_destroy(NwAudioEngine *engine) {
 
 bool nw_audio_using_jack(const NwAudioEngine *engine) {
     return engine ? engine->using_jack : false;
+}
+
+uint32_t nw_audio_sample_rate(const NwAudioEngine *engine) {
+    return engine ? effective_rate(engine, current_project(engine)) : 0u;
+}
+
+void nw_audio_set_sample_rate(NwAudioEngine *engine, uint32_t rate) {
+    if (!engine || rate == 0) return;
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_SET_SAMPLE_RATE;
+    command.payload.sample_rate.rate = rate;
+    nw_audio_enqueue_command(engine, &command);
 }
 
 bool nw_audio_enqueue_command(NwAudioEngine *engine,
