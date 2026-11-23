@@ -162,6 +162,20 @@ static void process_commands(NwAudioEngine *engine) {
             reset_held_voices(engine);
             engine->midi_reset_pending = true;
             break;
+        case NW_AUDIO_CMD_SET_TRANSPORT_TIME: {
+            const double seconds = command.payload.transport.time > 0.0
+                                       ? command.payload.transport.time
+                                       : 0.0;
+            atomic_store_explicit(
+                &engine->transport_frame,
+                (uint64_t)seconds_to_frames(seconds,
+                                            effective_rate(engine,
+                                                           current_project(engine))),
+                memory_order_relaxed);
+            reset_held_voices(engine);
+            engine->midi_reset_pending = true;
+            break;
+        }
         case NW_AUDIO_CMD_SET_TEMPO:
             if (command.payload.tempo.tempo > 0.0) {
                 atomic_store_explicit(&engine->tempo,
@@ -201,6 +215,10 @@ static void process_commands(NwAudioEngine *engine) {
                                   memory_order_relaxed);
             atomic_store_explicit(&engine->master_override_valid, 1,
                                   memory_order_relaxed);
+            break;
+        case NW_AUDIO_CMD_FLUSH_VOICES:
+            engine->midi_reset_pending = true;
+            reset_held_voices(engine);
             break;
         case NW_AUDIO_CMD_PUBLISH_CLIP:
         case NW_AUDIO_CMD_REMOVE_CLIP:
@@ -523,6 +541,16 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
         memset(right, 0, sizeof(float) * frames);
     }
 
+    /* Panic even while stopped: a flush/seek command must clear held notes in
+     * the sink immediately instead of lingering until the next play. */
+    if (engine->midi_reset_pending) {
+        uint32_t panic_count = 0;
+        emit_panic(engine, 0, 0, engine->events, &panic_count);
+        dispatch_events(engine, engine->events, panic_count);
+        reset_held_voices(engine);
+        engine->midi_reset_pending = false;
+    }
+
     const bool playing =
         atomic_load_explicit(&engine->playing, memory_order_relaxed) != 0;
     float peak_l = 0.0f;
@@ -532,14 +560,6 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
         uint64_t position =
             atomic_load_explicit(&engine->transport_frame, memory_order_relaxed);
         uint32_t done = 0;
-
-        if (engine->midi_reset_pending) {
-            uint32_t panic_count = 0;
-            emit_panic(engine, 0, 0, engine->events, &panic_count);
-            dispatch_events(engine, engine->events, panic_count);
-            reset_held_voices(engine);
-            engine->midi_reset_pending = false;
-        }
 
         while (done < frames) {
             uint32_t segment = frames - done;
@@ -784,6 +804,19 @@ int nw_audio_playing(const NwAudioEngine *engine) {
 void nw_audio_reset(NwAudioEngine *engine) {
     NwAudioCommand command = {0};
     command.kind = NW_AUDIO_CMD_RESET_TRANSPORT;
+    nw_audio_enqueue_command(engine, &command);
+}
+
+void nw_audio_set_time(NwAudioEngine *engine, double seconds) {
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_SET_TRANSPORT_TIME;
+    command.payload.transport.time = seconds > 0.0 ? seconds : 0.0;
+    nw_audio_enqueue_command(engine, &command);
+}
+
+void nw_audio_flush_voices(NwAudioEngine *engine) {
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_FLUSH_VOICES;
     nw_audio_enqueue_command(engine, &command);
 }
 

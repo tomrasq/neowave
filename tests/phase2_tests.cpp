@@ -129,6 +129,19 @@ void test_transport_and_snapshot() {
     nw_audio_render(engine, left, right, 256);
     CHECK_NEAR(nw_audio_time(engine), 256.0 / 48000.0, 1e-9);
 
+    nw_audio_set_time(engine, 1.5);
+    nw_audio_render(engine, left, right, 0);
+    CHECK_NEAR(nw_audio_time(engine), 1.5, 1e-9);
+    CHECK(nw_audio_playing(engine) == 1);
+
+    nw_audio_flush_voices(engine);
+    nw_audio_render(engine, left, right, 0);
+    CHECK_NEAR(nw_audio_time(engine), 1.5, 1e-9);
+
+    nw_audio_set_time(engine, -2.0);
+    nw_audio_render(engine, left, right, 0);
+    CHECK_NEAR(nw_audio_time(engine), 0.0, 1e-9);
+
     command = make_command(NW_AUDIO_CMD_SET_PLAYING, 10002);
     command.payload.transport.playing = false;
     CHECK(nw_audio_enqueue_command(engine, &command));
@@ -296,6 +309,31 @@ void test_loaded_project_publish() {
     nw_audio_destroy(engine);
 }
 
+void test_paused_flush_dispatches_panic() {
+    NwAudioEngine *engine = nw_audio_create_offline();
+    CHECK(engine != nullptr);
+    if (!engine) return;
+
+    MidiCapture capture;
+    nw_audio_set_midi_sink(engine, capture_midi, &capture);
+
+    nw_audio_flush_voices(engine);
+    nw_audio_render(engine, nullptr, nullptr, 0);
+
+    bool found_all_notes_off = false;
+    bool found_all_sounds_off = false;
+    for (const CapturedEvent &event : capture.events) {
+        if (event.status == 0xb0 && event.pitch == 123) found_all_notes_off = true;
+        if (event.status == 0xb0 && event.pitch == 120) found_all_sounds_off = true;
+    }
+    CHECK(found_all_notes_off);
+    CHECK(found_all_sounds_off);
+    CHECK(capture.events.size() >= 130);
+    CHECK_NEAR(nw_audio_time(engine), 0.0, 1e-9);
+
+    nw_audio_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -304,6 +342,7 @@ int main() {
     test_loop_wrap();
     test_midi_events();
     test_loaded_project_publish();
+    test_paused_flush_dispatches_panic();
 
     std::cout << "phase2 checks: " << g_checks << ", failures: " << g_failures
               << '\n';

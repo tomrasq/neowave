@@ -1,5 +1,8 @@
 #include "model/arrangement.h"
 
+#include "editor/editor.h"
+#include "model/project.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +20,21 @@ const Color kLineStrong    = rgba(0.230f, 0.260f, 0.315f);
 const Color kText          = rgba(0.880f, 0.900f, 0.940f);
 const Color kTextDim       = rgba(0.560f, 0.600f, 0.670f);
 const Color kClipBorder    = rgba(0.030f, 0.040f, 0.060f);
+const Color kSelected      = rgba(1.000f, 0.780f, 0.340f);
+const Color kNeedleText    = rgba(1.000f, 0.400f, 0.320f);
+
+Color track_color(int index) {
+    static const Color palette[] = {
+        rgba(0.850f, 0.430f, 0.260f),
+        rgba(0.300f, 0.680f, 0.470f),
+        rgba(0.400f, 0.580f, 0.900f),
+        rgba(0.680f, 0.430f, 0.850f),
+        rgba(0.900f, 0.700f, 0.300f),
+        rgba(0.350f, 0.720f, 0.800f),
+    };
+    return palette[static_cast<std::size_t>(index) %
+                   (sizeof(palette) / sizeof(palette[0]))];
+}
 
 float pseudo_random(int seed, int index) {
     std::uint32_t x = static_cast<std::uint32_t>(seed) * 747796405u +
@@ -175,6 +193,22 @@ void draw_clips(Renderer &renderer, const Arrangement &arrangement, const Layout
         const Rect clip_rect = rect(cx, y, cw, h);
         const Color color = arrangement.track(clip.track).color;
         draw_clip_body(renderer, clip, color, clip_rect, arrangement.view_mode());
+
+        if (clip.selected) {
+            hline(renderer, clip_rect.x, clip_rect.y, clip_rect.w, kSelected, 2.0f);
+            hline(renderer, clip_rect.x, clip_rect.y + clip_rect.h - 2.0f,
+                  clip_rect.w, kSelected, 2.0f);
+            vline(renderer, clip_rect.x, clip_rect.y, clip_rect.h, kSelected, 2.0f);
+            vline(renderer, clip_rect.x + clip_rect.w - 2.0f, clip_rect.y,
+                  clip_rect.h, kSelected, 2.0f);
+            if (clip_rect.w >= 18.0f) {
+                fill(renderer, rect(clip_rect.x + 2.0f, clip_rect.y + 8.0f,
+                                    2.0f, clip_rect.h - 16.0f), kSelected);
+                fill(renderer, rect(clip_rect.x + clip_rect.w - 4.0f,
+                                    clip_rect.y + 8.0f, 2.0f,
+                                    clip_rect.h - 16.0f), kSelected);
+            }
+        }
     }
 }
 
@@ -198,6 +232,11 @@ void draw_track_headers(Renderer &renderer, const Arrangement &arrangement,
         renderer.text(t.x + 28.0f, y + 11.0f,
                       arrangement.track(i).name.c_str(), kText, 1);
         renderer.text(t.x + 28.0f, y + 30.0f, "STEREO", kTextDim, 1);
+        if (arrangement.track(i).muted) {
+            renderer.text(t.x + 92.0f, y + 30.0f, "M", kNeedleText, 1);
+        } else if (arrangement.track(i).solo) {
+            renderer.text(t.x + 92.0f, y + 30.0f, "S", kSelected, 1);
+        }
 
         hline(renderer, t.x, y + track_h - 1.0f, t.w, kLine);
     }
@@ -223,23 +262,7 @@ void draw_panel(Renderer &renderer, const Layout &layout) {
 
 } // namespace
 
-Arrangement::Arrangement() {
-    tracks_.push_back({"DRUMS", rgba(0.850f, 0.430f, 0.260f)});
-    tracks_.push_back({"BASS",  rgba(0.300f, 0.680f, 0.470f)});
-    tracks_.push_back({"KEYS",  rgba(0.400f, 0.580f, 0.900f)});
-    tracks_.push_back({"PAD",   rgba(0.680f, 0.430f, 0.850f)});
-    tracks_.push_back({"LEAD",  rgba(0.900f, 0.700f, 0.300f)});
-    tracks_.push_back({"FX",    rgba(0.350f, 0.720f, 0.800f)});
-
-    const float starts[10] = {0.0f, 8.0f, 4.0f, 16.0f, 12.0f,
-                              24.0f, 20.0f, 32.0f, 28.0f, 40.0f};
-    const float lengths[10] = {7.5f, 7.5f, 7.5f, 7.5f, 11.5f,
-                               7.5f, 11.5f, 7.5f, 11.5f, 15.5f};
-
-    for (int i = 0; i < 10; ++i) {
-        clips_.push_back({i % 6, starts[i], lengths[i], 100 + i * 17});
-    }
-}
+Arrangement::Arrangement() = default;
 
 const Track &Arrangement::track(int index) const {
     static const Track empty{};
@@ -251,6 +274,65 @@ const Clip &Arrangement::clip(int index) const {
     static const Clip empty{};
     if (index < 0 || index >= clip_count()) return empty;
     return clips_[static_cast<std::size_t>(index)];
+}
+
+std::uint64_t Arrangement::track_id(int index) const {
+    if (index < 0 || index >= track_count()) return kInvalidStableId;
+    return tracks_[static_cast<std::size_t>(index)].id;
+}
+
+std::uint64_t Arrangement::clip_id(int index) const {
+    if (index < 0 || index >= clip_count()) return kInvalidStableId;
+    return clips_[static_cast<std::size_t>(index)].id;
+}
+
+double Arrangement::beat_from_time(double seconds) const {
+    if (tempo_ <= 0.0 || seconds < 0.0) return 0.0;
+    return seconds * tempo_ / 60.0;
+}
+
+double Arrangement::time_from_beat(double beat) const {
+    if (tempo_ <= 0.0 || beat < 0.0) return 0.0;
+    return beat * 60.0 / tempo_;
+}
+
+void Arrangement::sync_from_project(const ProjectModel &project,
+                                    const EditorSelection &selection,
+                                    double tempo) {
+    tracks_.clear();
+    clips_.clear();
+    tempo_ = tempo > 0.0 ? tempo : DEFAULT_TEMPO;
+
+    float max_end_beat = 64.0f;
+    for (std::size_t t = 0; t < project.tracks.size(); ++t) {
+        const TrackModel &source = project.tracks[t];
+        Track view;
+        view.id = source.id;
+        view.name = source.name.empty()
+                        ? "TRACK " + std::to_string(t + 1)
+                        : source.name;
+        view.color = track_color(static_cast<int>(t));
+        view.muted = source.muted;
+        view.solo = source.solo;
+        tracks_.push_back(view);
+
+        for (const ClipModel &clip : source.clips) {
+            Clip item;
+            item.id = clip.id;
+            item.track = static_cast<int>(t);
+            item.start_beat = static_cast<float>(beat_from_time(clip.start_time));
+            item.length_beats = static_cast<float>(beat_from_time(clip.duration));
+            item.seed = static_cast<int>(clip.id & 0x7fffffffu);
+            item.selected = selection.contains(clip.id);
+            clips_.push_back(item);
+            max_end_beat = std::max(max_end_beat, item.start_beat + item.length_beats);
+        }
+    }
+
+    total_beats_ = std::ceil(max_end_beat + 8.0f);
+    if (scroll_beats_ > total_beats_ - 4.0f) {
+        scroll_beats_ = std::max(0.0f, total_beats_ - 4.0f);
+    }
 }
 
 void Arrangement::set_pixels_per_beat(float value) {

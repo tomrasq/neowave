@@ -11,6 +11,8 @@ struct OverlayState {
     float meter_r = 0.0f;
     float peak_l = 0.0f;
     float peak_r = 0.0f;
+    bool selecting = false;
+    Rect selection_rect{};
 };
 
 void draw_overlay(Renderer &renderer, const Layout &layout,

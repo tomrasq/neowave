@@ -53,6 +53,10 @@ void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
 void nw_audio_set_playing(NwAudioEngine *engine, int playing);
 int  nw_audio_playing(const NwAudioEngine *engine);
 void nw_audio_reset(NwAudioEngine *engine);
+/* Seek without changing play state. Held notes are flushed on the next render. */
+void nw_audio_set_time(NwAudioEngine *engine, double seconds);
+/* Stop held voices without rewinding the transport. */
+void nw_audio_flush_voices(NwAudioEngine *engine);
 void nw_audio_update(NwAudioEngine *engine, double dt);
 double nw_audio_time(const NwAudioEngine *engine);
 void nw_audio_meters(const NwAudioEngine *engine, float *left, float *right);

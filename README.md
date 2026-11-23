@@ -15,16 +15,18 @@ application:
 - resizable main window with a 1680x940 default and a 640x360 minimum
 - typed C++ project model with stable IDs and old-project JSON/WAV compatibility
 - real-time C playback core with immutable snapshots and lock-free commands
+- retained editor core with stable-ID commands, history, and clipboard
 
 ## What this PoC demonstrates
 
 The arrangement grid, clips, track headers, ruler, and panel chrome are built
 once into an offscreen texture. They are rebuilt only when something actually
-changes: resize, zoom, grid toggle, view mode, or horizontal scroll.
+changes: resize, zoom, grid toggle, view mode, horizontal scroll, selection, or
+a committed clip edit.
 
-The playhead needle, meters, clock, buttons, toggle, slider, and radio group are
-drawn as a small dynamic overlay every frame. The app does not skip frames; it
-draws less static content instead.
+The playhead needle, meters, clock, buttons, toggles, slider, radio group, and
+rubber-band rectangle are drawn as a small dynamic overlay every frame. The app
+does not skip frames; it draws less static content instead.
 
 The widgets are retained: their state lives in `nw::UI` across frames, and the
 app re-declares their layout each frame. Hover, focus, press state, toggle
@@ -80,27 +82,58 @@ manual backend and is used by the deterministic tests.
 
 The core supports sample-accurate transport and loop wrap, audio clip fades,
 mono/stereo playback, pan, mute/solo, master gain, and MIDI note event
-generation with held-note counts and panic on transport reset. Meters and
+generation with held-note counts and panic on transport reset. Ruler scrubbing
+uses a non-rewinding transport seek command, and structural edits use a
+voice-flush command that stops held notes without moving the clock. Meters and
 transport state are published back to the UI through a seqlock-protected
-`NwAudioSnapshot`. Recording, live inputs, LV2/FX, clip editing, history, and
-offline bounce are intentionally not part of this phase.
+`NwAudioSnapshot`. Recording, live inputs, LV2/FX, and offline bounce are
+intentionally not part of this phase.
 
 When `./neowave-poc` is started without a path, it publishes a small generated
 sine-wave demo project so playback and meters can be exercised immediately.
 Passing an old project path loads it through the Phase 1 compatibility loader
 and publishes that project instead.
 
-`phase2-tests` covers transport advance/reset, snapshots, audio clip mixing,
-fades, mute, loop repeat, MIDI timing, and publishing a loaded reference
-project. It is included in `make test`.
+`phase2-tests` covers transport advance/reset/seek, voice flush, snapshots,
+audio clip mixing, fades, mute, loop repeat, MIDI timing, and publishing a
+loaded reference project. It is included in `make test`.
+
+## Retained editor phase
+
+Phase 3 adds a headless `nw::Editor` between the retained UI and the typed
+project model. All identity is by stable ID: selection, history batches,
+clipboard entries, and drag state never store raw pointers or array indexes.
+Commands are value-type batches with before/after geometry or mix state, so
+undo/redo belongs to the editor instance rather than global state.
+
+The editor supports click and rubber-band selection, group expansion, clip move
+and left/right trim, grid snapping (bypass with `Alt`), nudge, delete,
+duplicate, split at the playhead, copy/cut/paste, undo/redo, and mix/loop/tempo
+edits. Audio is republished once per committed edit, not for every mouse-move
+sample; selection-only changes only dirty the static arrangement layer.
+Structural edits also enqueue a voice flush. Recording, live inputs, LV2/FX
+editing, MIDI note editing, file import UI, bounce, and OS clipboard integration
+remain deferred.
+
+`phase3-tests` covers snapping, multi-clip move clamping, trim limits, history,
+split, clipboard, group selection, nudge, and edit flags. It is included in
+`make test`.
 
 ## Controls
 
 - `Space` — play/pause
 - `R` — reset transport clock
-- `Left` / `Right` — scroll arrangement
-- `Play/Pause` button — play/pause
-- `GRID` toggle — rebuild static layer with or without grid
+- `Left` / `Right` — scroll arrangement; `Alt` + arrows nudge selected clips
+- `Shift` + click — add to clip selection
+- drag a clip body — move selection; drag its left/right edge — trim
+- drag on empty arrange space — rubber-band selection
+- drag the ruler — seek transport
+- `Ctrl/Cmd+Z` — undo; `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` — redo
+- `Ctrl/Cmd+A/C/X/V/D` — select all, copy, cut, paste, duplicate
+- `Delete` / `Backspace` — delete selection
+- `S` — split selection at the playhead
+- `G` — toggle snapping
+- `GRID`, `SNAP`, `UNDO`, `REDO`, `DUPLICATE` buttons — panel actions
 - `ZOOM` slider — rebuild static layer at a new zoom level
 - `WAVE` / `BLOCK` / `NOTES` radio group — switch clip rendering mode
 
@@ -124,14 +157,18 @@ include/ui/                retained UI, layout, and overlay headers
 src/ui/                    UI widgets, layout, and dynamic overlay
 include/model/             typed project model and arrangement model
 src/model/                 model helpers and static arrangement scene
+include/editor/            retained editor core header
+src/editor/                selection, commands, history, and clipboard
 include/io/                WAV and old-project I/O headers
 src/io/                    WAV reader/writer and project JSON loader/saver
 tools/project_dump.cpp     deterministic headless project dump
 tests/phase1_tests.cpp     compatibility and round-trip checks
 tests/phase2_tests.cpp     real-time core checks
+tests/phase3_tests.cpp     retained editor core checks
 src/main.cpp               GLFW loop and composition
 ```
 
 This is deliberately not the complete Neowave application yet. Phase 1 focuses
-on compatibility and model structure, and Phase 2 focuses on the real-time
-playback core. The full editor features and modernized UX come in later phases.
+on compatibility and model structure, Phase 2 on the real-time playback core,
+and Phase 3 on the retained editor layer. Recording, live inputs, FX editing,
+note editing, import UI, bounce, and OS clipboard integration come later.

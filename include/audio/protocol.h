@@ -20,10 +20,12 @@ typedef enum NwAudioCommandKind {
     NW_AUDIO_CMD_NONE = 0,
     NW_AUDIO_CMD_SET_PLAYING,
     NW_AUDIO_CMD_RESET_TRANSPORT,
+    NW_AUDIO_CMD_SET_TRANSPORT_TIME,
     NW_AUDIO_CMD_SET_TEMPO,
     NW_AUDIO_CMD_SET_TIME_SIGNATURE,
     NW_AUDIO_CMD_SET_TRACK_MIX,
     NW_AUDIO_CMD_SET_MASTER_VOLUME,
+    NW_AUDIO_CMD_FLUSH_VOICES,
     NW_AUDIO_CMD_PUBLISH_CLIP,
     NW_AUDIO_CMD_REMOVE_CLIP,
     NW_AUDIO_CMD_SET_FX_ENABLED,
@@ -38,6 +40,7 @@ typedef struct NwAudioCommand {
     union {
         struct {
             bool playing;
+            double time;
         } transport;
 
         struct {
