@@ -1,29 +1,103 @@
 #ifndef NW_UI_H
 #define NW_UI_H
 
+#include <cstddef>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "render/renderer.h"
+#include "ui/theme.h"
 
 namespace nw {
 
 enum class WidgetKind {
     Button,
+    IconButton,
     Toggle,
-    Slider,
     Radio,
+    Slider,
+    TextField,
+    List,
+    Menu,
+    ScrollBar,
+};
+
+enum class UiLayer {
+    Canvas = -100,
+    Sidebar = -50,
+    Backdrop = -10,
+    Popup = 100,
+};
+
+enum class UiKey {
+    Unknown = 0,
+    Space = 32,
+    A = 65,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Backspace = 256,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+    Enter,
+    Escape,
+    Tab,
+};
+
+enum UiModBits {
+    kUiModCtrl = 1u << 0,
+    kUiModShift = 1u << 1,
+    kUiModAlt = 1u << 2,
+};
+
+struct UiInput {
+    float mouse_x = 0.0f;
+    float mouse_y = 0.0f;
+    bool mouse_down = false;
+    bool mouse_clicked = false;
+    bool mouse_released = false;
+    int mods = 0;
 };
 
 struct Widget {
     std::string id;
     std::string label;
+    std::string popup_id;
     Rect rect{};
     WidgetKind kind = WidgetKind::Button;
+    UiLayer layer = UiLayer::Canvas;
+    int order = 0;
 
     bool visible = true;
     bool enabled = true;
+    bool seen = false;
     bool hover = false;
     bool focused = false;
     bool pressed = false;
@@ -37,28 +111,59 @@ struct Widget {
     int group = -1;
     int option = -1;
 
-    std::function<void(Widget &)> on_change;
-};
+    IconId icon = IconId::Menu;
+    int icon_size = 16;
+    Color active_color = kThemeAccent;
 
-struct RadioGroup {
-    std::string id;
-    int selected = 0;
-    std::vector<int> options;
+    std::string text;
+    std::size_t cursor = 0;
+
+    std::vector<std::string> items;
+    int selected_item = -1;
+    bool vertical = false;
+    float scroll_min = 0.0f;
+    float scroll_max = 1.0f;
+    float visible_ratio = 0.25f;
+    bool compact = false;
+    int precision = 2;
+
+    std::function<void(Widget &)> on_change;
 };
 
 class UI {
 public:
+    void set_screen_rect(Rect r) { screen_rect_ = r; }
+
+    void begin(const UiInput &input);
     void begin(float mouse_x, float mouse_y, bool mouse_down,
                bool mouse_clicked, bool mouse_released);
     void end();
 
     Widget &button(const char *id, const char *label, Rect r,
                    std::function<void(Widget &)> on_change = {});
+    Widget &icon_button(const char *id, IconId icon, Rect r,
+                        std::function<void(Widget &)> on_change = {});
     Widget &toggle(const char *id, const char *label, Rect r, bool initial,
+                   std::function<void(Widget &)> on_change = {});
+    Widget &toggle(const char *id, const char *label, Rect r, bool initial,
+                   Color active_color,
                    std::function<void(Widget &)> on_change = {});
     Widget &slider(const char *id, const char *label, Rect r,
                    float min_value, float max_value, float initial,
-                   std::function<void(Widget &)> on_change = {});
+                   std::function<void(Widget &)> on_change = {},
+                   bool compact = false, int precision = 2);
+    Widget &text_field(const char *id, const char *initial, Rect r,
+                       std::function<void(Widget &)> on_change = {});
+    Widget &list(const char *id, const std::vector<std::string> &items,
+                 int selected, Rect r,
+                 std::function<void(Widget &)> on_change = {});
+    Widget &menu(const char *id, const char *label, Rect r,
+                 const char *popup_id,
+                 std::function<void(Widget &)> on_change = {});
+    Widget &scrollbar(const char *id, Rect r, float value, float min_value,
+                      float max_value, bool vertical,
+                      std::function<void(Widget &)> on_change = {},
+                      float visible_ratio = 0.25f);
     void radio_group(const char *group, Rect r, const char *const *labels,
                      int count, float spacing,
                      std::function<void(Widget &)> on_change = {});
@@ -67,31 +172,104 @@ public:
     const Widget *find(const char *id) const;
 
     void set_toggle(const char *id, bool value);
+    void set_text(const char *id, const std::string &text);
     void set_radio_selected(const char *group, int selected);
     int radio_selected(const char *group) const;
+
+    void begin_layer(UiLayer layer);
+    void end_layer();
+    bool begin_popup(const char *id, Rect r, bool modal = false);
+    void end_popup();
+
+    void open_popup(const char *id, Rect r, bool modal = false);
+    void close_popup(const char *id);
+    void close_top_popup();
+    bool popup_open(const char *id) const;
+    bool any_popup_open() const { return !popups_.empty(); }
+    bool any_modal_popup() const;
+
+    void bind_shortcut(const char *id, UiKey key, int mods,
+                       std::function<void()> fn);
+    bool key_event(UiKey key, int mods = 0, bool press = true);
+    bool text_event(const char *text);
+
+    void inject_mouse(const UiInput &input);
+    bool inject_key(UiKey key, int mods = 0);
+    bool inject_text(const char *text);
+
+    void focus(const char *id);
+    const char *focused_id() const;
+    bool dragging(const char *id) const;
+    bool ui_dirty() const { return any_changed_; }
 
     void draw(Renderer &renderer) const;
 
 private:
+    struct RadioGroup {
+        std::string id;
+        int selected = 0;
+        std::vector<std::string> option_ids;
+    };
+
+    struct Popup {
+        std::string id;
+        Rect rect{};
+        bool modal = false;
+    };
+
+    struct Shortcut {
+        std::string id;
+        UiKey key = UiKey::Unknown;
+        int mods = 0;
+        std::function<void()> fn;
+    };
+
     int find_index(const char *id) const;
     int find_group_index(const char *group) const;
+    int find_popup_index(const char *id) const;
     Widget &add_or_update(const Widget &spec, bool reset_value);
 
     void process_events();
     void update_slider(Widget &widget, float mouse_x);
+    void update_scrollbar(Widget &widget, float mouse_x, float mouse_y);
     void activate(Widget &widget);
+    void handle_text_key(Widget &widget, UiKey key, int mods);
+
+    int hit_test(float x, float y) const;
+    bool widget_hittable(const Widget &widget) const;
     static bool contains(const Rect &r, float x, float y);
+
+    void draw_widget(Renderer &renderer, const Widget &widget) const;
+    void draw_text_centered(Renderer &renderer, const Rect &r,
+                            const char *text, Color color) const;
 
     std::vector<Widget> widgets_;
     std::vector<RadioGroup> groups_;
+    std::vector<Popup> popups_;
+    std::vector<Shortcut> shortcuts_;
 
+    UiLayer current_layer_ = UiLayer::Canvas;
+    std::string current_popup_;
+    std::vector<std::pair<UiLayer, std::string>> layer_stack_;
+    int order_counter_ = 0;
+
+    Rect screen_rect_{0.0f, 0.0f, 0.0f, 0.0f};
     float mouse_x_ = 0.0f;
     float mouse_y_ = 0.0f;
     bool mouse_down_ = false;
     bool mouse_clicked_ = false;
     bool mouse_released_ = false;
+    int mods_ = 0;
+
+    bool has_pending_mouse_ = false;
+    UiInput pending_mouse_;
+
     int captured_ = -1;
     int focused_ = -1;
+    int pressed_row_ = -1;
+    float capture_x_ = 0.0f;
+    float capture_y_ = 0.0f;
+    bool any_changed_ = false;
 };
 
 } // namespace nw

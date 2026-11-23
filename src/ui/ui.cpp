@@ -9,21 +9,7 @@ namespace nw {
 
 namespace {
 
-const Color kWidgetBg       = rgba(0.120f, 0.145f, 0.190f);
-const Color kWidgetHover    = rgba(0.175f, 0.210f, 0.270f);
-const Color kWidgetPressed  = rgba(0.090f, 0.110f, 0.150f);
-const Color kWidgetBorder   = rgba(0.270f, 0.310f, 0.380f);
-const Color kWidgetFocus    = rgba(0.250f, 0.560f, 0.950f);
-const Color kText           = rgba(0.880f, 0.900f, 0.940f);
-const Color kTextDim        = rgba(0.560f, 0.600f, 0.670f);
-const Color kAccent         = rgba(0.220f, 0.560f, 0.940f);
-const Color kTrack          = rgba(0.070f, 0.085f, 0.115f);
-const Color kKnob           = rgba(0.780f, 0.820f, 0.880f);
-
-float text_width(const char *str, int scale) {
-    if (!str) return 0.0f;
-    return static_cast<float>(std::strlen(str)) * 6.0f * static_cast<float>(scale);
-}
+constexpr float kListRowHeight = 22.0f;
 
 void border(Renderer &renderer, const Rect &r, Color c, float t = 1.0f) {
     renderer.rectf(rect(r.x, r.y, r.w, t), c);
@@ -32,23 +18,58 @@ void border(Renderer &renderer, const Rect &r, Color c, float t = 1.0f) {
     renderer.rectf(rect(r.x + r.w - t, r.y, t, r.h), c);
 }
 
+int layer_rank(UiLayer layer) {
+    return static_cast<int>(layer);
+}
+
 } // namespace
 
-void UI::begin(float mouse_x, float mouse_y, bool mouse_down,
-               bool mouse_clicked, bool mouse_released) {
-    mouse_x_ = mouse_x;
-    mouse_y_ = mouse_y;
-    mouse_down_ = mouse_down;
-    mouse_clicked_ = mouse_clicked;
-    mouse_released_ = mouse_released;
+void UI::begin(const UiInput &input) {
+    if (has_pending_mouse_) {
+        mouse_x_ = pending_mouse_.mouse_x;
+        mouse_y_ = pending_mouse_.mouse_y;
+        mouse_down_ = pending_mouse_.mouse_down;
+        mouse_clicked_ = pending_mouse_.mouse_clicked;
+        mouse_released_ = pending_mouse_.mouse_released;
+        mods_ = pending_mouse_.mods;
+        has_pending_mouse_ = false;
+    } else {
+        mouse_x_ = input.mouse_x;
+        mouse_y_ = input.mouse_y;
+        mouse_down_ = input.mouse_down;
+        mouse_clicked_ = input.mouse_clicked;
+        mouse_released_ = input.mouse_released;
+        mods_ = input.mods;
+    }
 
+    order_counter_ = 0;
+    any_changed_ = false;
     for (Widget &widget : widgets_) {
         widget.changed = false;
+        widget.seen = false;
+        widget.hover = false;
     }
 }
 
+void UI::begin(float mouse_x, float mouse_y, bool mouse_down,
+               bool mouse_clicked, bool mouse_released) {
+    UiInput input;
+    input.mouse_x = mouse_x;
+    input.mouse_y = mouse_y;
+    input.mouse_down = mouse_down;
+    input.mouse_clicked = mouse_clicked;
+    input.mouse_released = mouse_released;
+    begin(input);
+}
+
 void UI::end() {
+    for (Widget &widget : widgets_) {
+        if (!widget.seen) widget.visible = false;
+    }
     process_events();
+    for (std::size_t i = 0; i < widgets_.size(); ++i) {
+        widgets_[i].focused = static_cast<int>(i) == focused_;
+    }
 }
 
 int UI::find_index(const char *id) const {
@@ -67,6 +88,14 @@ int UI::find_group_index(const char *group) const {
     return -1;
 }
 
+int UI::find_popup_index(const char *id) const {
+    if (!id) return -1;
+    for (std::size_t i = 0; i < popups_.size(); ++i) {
+        if (popups_[i].id == id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 Widget *UI::find(const char *id) {
     const int index = find_index(id);
     return index >= 0 ? &widgets_[static_cast<std::size_t>(index)] : nullptr;
@@ -79,30 +108,45 @@ const Widget *UI::find(const char *id) const {
 
 Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
     const int index = find_index(spec.id.c_str());
+    Widget *widget = nullptr;
     if (index < 0) {
         widgets_.push_back(spec);
-        return widgets_.back();
+        widget = &widgets_.back();
+    } else {
+        widget = &widgets_[static_cast<std::size_t>(index)];
+        widget->label = spec.label;
+        widget->popup_id = spec.popup_id;
+        widget->rect = spec.rect;
+        widget->kind = spec.kind;
+        widget->layer = spec.layer;
+        widget->visible = spec.visible;
+        widget->enabled = spec.enabled;
+        widget->min_value = spec.min_value;
+        widget->max_value = spec.max_value;
+        widget->group = spec.group;
+        widget->option = spec.option;
+        widget->icon = spec.icon;
+        widget->icon_size = spec.icon_size;
+        widget->active_color = spec.active_color;
+        widget->items = spec.items;
+        widget->vertical = spec.vertical;
+        widget->scroll_min = spec.scroll_min;
+        widget->scroll_max = spec.scroll_max;
+        widget->visible_ratio = spec.visible_ratio;
+        widget->compact = spec.compact;
+        widget->precision = spec.precision;
+        if (reset_value) {
+            widget->value_bool = spec.value_bool;
+            widget->value = spec.value;
+            widget->text = spec.text;
+            widget->cursor = spec.cursor;
+            widget->selected_item = spec.selected_item;
+        }
+        if (spec.on_change) widget->on_change = spec.on_change;
     }
-
-    Widget &widget = widgets_[static_cast<std::size_t>(index)];
-    widget.label = spec.label;
-    widget.rect = spec.rect;
-    widget.kind = spec.kind;
-    widget.visible = spec.visible;
-    widget.enabled = spec.enabled;
-    widget.min_value = spec.min_value;
-    widget.max_value = spec.max_value;
-    widget.group = spec.group;
-    widget.option = spec.option;
-
-    if (reset_value) {
-        widget.value_bool = spec.value_bool;
-        widget.value = spec.value;
-    }
-    if (spec.on_change) {
-        widget.on_change = spec.on_change;
-    }
-    return widget;
+    widget->seen = true;
+    widget->order = ++order_counter_;
+    return *widget;
 }
 
 Widget &UI::button(const char *id, const char *label, Rect r,
@@ -112,33 +156,128 @@ Widget &UI::button(const char *id, const char *label, Rect r,
     spec.label = label ? label : "";
     spec.rect = r;
     spec.kind = WidgetKind::Button;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, false);
+}
+
+Widget &UI::icon_button(const char *id, IconId icon, Rect r,
+                        std::function<void(Widget &)> on_change) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::IconButton;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.icon = icon;
+    spec.icon_size = 16;
     spec.on_change = std::move(on_change);
     return add_or_update(spec, false);
 }
 
 Widget &UI::toggle(const char *id, const char *label, Rect r, bool initial,
                    std::function<void(Widget &)> on_change) {
+    return toggle(id, label, r, initial, kThemeAccent, std::move(on_change));
+}
+
+Widget &UI::toggle(const char *id, const char *label, Rect r, bool initial,
+                   Color active_color,
+                   std::function<void(Widget &)> on_change) {
     Widget spec;
     spec.id = id ? id : "";
     spec.label = label ? label : "";
     spec.rect = r;
     spec.kind = WidgetKind::Toggle;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
     spec.value_bool = initial;
+    spec.active_color = active_color;
     spec.on_change = std::move(on_change);
     return add_or_update(spec, true);
 }
 
 Widget &UI::slider(const char *id, const char *label, Rect r,
                    float min_value, float max_value, float initial,
-                   std::function<void(Widget &)> on_change) {
+                   std::function<void(Widget &)> on_change,
+                   bool compact, int precision) {
     Widget spec;
     spec.id = id ? id : "";
     spec.label = label ? label : "";
     spec.rect = r;
     spec.kind = WidgetKind::Slider;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
     spec.min_value = min_value;
     spec.max_value = max_value;
     spec.value = initial;
+    spec.compact = compact;
+    spec.precision = std::max(0, std::min(6, precision));
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, true);
+}
+
+Widget &UI::text_field(const char *id, const char *initial, Rect r,
+                       std::function<void(Widget &)> on_change) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::TextField;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.text = initial ? initial : "";
+    spec.cursor = spec.text.size();
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, true);
+}
+
+Widget &UI::list(const char *id, const std::vector<std::string> &items,
+                 int selected, Rect r,
+                 std::function<void(Widget &)> on_change) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::List;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.items = items;
+    spec.selected_item = selected;
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, true);
+}
+
+Widget &UI::menu(const char *id, const char *label, Rect r,
+                 const char *popup_id,
+                 std::function<void(Widget &)> on_change) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.label = label ? label : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::Menu;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.popup_id = popup_id ? popup_id : "";
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, false);
+}
+
+Widget &UI::scrollbar(const char *id, Rect r, float value, float min_value,
+                      float max_value, bool vertical,
+                      std::function<void(Widget &)> on_change,
+                      float visible_ratio) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::ScrollBar;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.value = value;
+    spec.min_value = min_value;
+    spec.max_value = max_value;
+    spec.vertical = vertical;
+    spec.scroll_min = min_value;
+    spec.scroll_max = max_value;
+    spec.visible_ratio = std::max(0.05f, std::min(1.0f, visible_ratio));
     spec.on_change = std::move(on_change);
     return add_or_update(spec, true);
 }
@@ -152,34 +291,31 @@ void UI::radio_group(const char *group, Rect r, const char *const *labels,
     if (group_index < 0) {
         RadioGroup new_group;
         new_group.id = group;
-        new_group.selected = 0;
         groups_.push_back(new_group);
         group_index = static_cast<int>(groups_.size()) - 1;
     }
 
     RadioGroup &radio = groups_[static_cast<std::size_t>(group_index)];
-    radio.options.clear();
+    radio.option_ids.clear();
 
     for (int i = 0; i < count; ++i) {
-        char id_buf[128];
-        std::snprintf(id_buf, sizeof(id_buf), "%s:%d", group, i);
-
-        Rect option_rect = rect(r.x + static_cast<float>(i) * spacing,
-                                r.y,
-                                spacing - 6.0f,
-                                r.h);
+        const std::string option_id = std::string(group) + ":" + std::to_string(i);
+        const Rect option_rect = rect(r.x + static_cast<float>(i) * spacing,
+                                      r.y, std::max(8.0f, spacing - 4.0f), r.h);
 
         Widget spec;
-        spec.id = id_buf;
+        spec.id = option_id;
         spec.label = labels[i] ? labels[i] : "";
         spec.rect = option_rect;
         spec.kind = WidgetKind::Radio;
+        spec.layer = current_layer_;
+        spec.popup_id = current_popup_;
         spec.group = group_index;
         spec.option = i;
         spec.on_change = on_change;
 
-        Widget &widget = add_or_update(spec, false);
-        radio.options.push_back(static_cast<int>(&widget - widgets_.data()));
+        add_or_update(spec, false);
+        radio.option_ids.push_back(option_id);
     }
 }
 
@@ -188,13 +324,20 @@ void UI::set_toggle(const char *id, bool value) {
     if (widget) widget->value_bool = value;
 }
 
+void UI::set_text(const char *id, const std::string &text) {
+    Widget *widget = find(id);
+    if (!widget) return;
+    widget->text = text;
+    widget->cursor = std::min(widget->cursor, text.size());
+}
+
 void UI::set_radio_selected(const char *group, int selected) {
     const int group_index = find_group_index(group);
     if (group_index < 0) return;
     RadioGroup &radio = groups_[static_cast<std::size_t>(group_index)];
-    if (radio.options.empty()) return;
-    radio.selected = std::max(0, std::min(selected,
-                                          static_cast<int>(radio.options.size()) - 1));
+    if (radio.option_ids.empty()) return;
+    radio.selected = std::max(
+        0, std::min(selected, static_cast<int>(radio.option_ids.size()) - 1));
 }
 
 int UI::radio_selected(const char *group) const {
@@ -202,27 +345,277 @@ int UI::radio_selected(const char *group) const {
     return group_index >= 0 ? groups_[static_cast<std::size_t>(group_index)].selected : 0;
 }
 
+void UI::begin_layer(UiLayer layer) {
+    layer_stack_.push_back({current_layer_, current_popup_});
+    current_layer_ = layer;
+}
+
+void UI::end_layer() {
+    if (layer_stack_.empty()) return;
+    const std::pair<UiLayer, std::string> previous = layer_stack_.back();
+    layer_stack_.pop_back();
+    current_layer_ = previous.first;
+    current_popup_ = previous.second;
+}
+
+bool UI::begin_popup(const char *id, Rect r, bool modal) {
+    if (!id || !*id) return false;
+    if (!popup_open(id)) open_popup(id, r, modal);
+    begin_layer(UiLayer::Popup);
+    current_popup_ = id;
+    return true;
+}
+
+void UI::end_popup() {
+    end_layer();
+}
+
+void UI::open_popup(const char *id, Rect r, bool modal) {
+    if (!id || !*id) return;
+    const int index = find_popup_index(id);
+    if (index >= 0) {
+        Popup &popup = popups_[static_cast<std::size_t>(index)];
+        popup.rect = r;
+        popup.modal = popup.modal || modal;
+        popups_.push_back(popup);
+        popups_.erase(popups_.begin() + index);
+        return;
+    }
+    popups_.push_back({id, r, modal});
+}
+
+void UI::close_popup(const char *id) {
+    const int index = find_popup_index(id);
+    if (index < 0) return;
+    popups_.erase(popups_.begin() + index);
+    for (Widget &widget : widgets_) {
+        if (widget.popup_id == id) {
+            widget.visible = false;
+            widget.pressed = false;
+        }
+    }
+    if (focused_ >= 0 && focused_ < static_cast<int>(widgets_.size()) &&
+        widgets_[static_cast<std::size_t>(focused_)].popup_id == id) {
+        focused_ = -1;
+    }
+}
+
+void UI::close_top_popup() {
+    if (popups_.empty()) return;
+    close_popup(popups_.back().id.c_str());
+}
+
+bool UI::popup_open(const char *id) const {
+    return find_popup_index(id) >= 0;
+}
+
+bool UI::any_modal_popup() const {
+    for (const Popup &popup : popups_) {
+        if (popup.modal) return true;
+    }
+    return false;
+}
+
+void UI::bind_shortcut(const char *id, UiKey key, int mods,
+                       std::function<void()> fn) {
+    if (!id || !*id) return;
+    for (Shortcut &shortcut : shortcuts_) {
+        if (shortcut.id == id) {
+            shortcut.key = key;
+            shortcut.mods = mods;
+            shortcut.fn = std::move(fn);
+            return;
+        }
+    }
+    shortcuts_.push_back({id, key, mods, std::move(fn)});
+}
+
+bool UI::key_event(UiKey key, int mods, bool press) {
+    if (!press) return false;
+
+    if (focused_ >= 0 && focused_ < static_cast<int>(widgets_.size())) {
+        Widget &widget = widgets_[static_cast<std::size_t>(focused_)];
+        if (widget.visible && widget.enabled &&
+            widget.kind == WidgetKind::TextField) {
+            handle_text_key(widget, key, mods);
+            return true;
+        }
+    }
+
+    for (const Shortcut &shortcut : shortcuts_) {
+        if (shortcut.key == key && shortcut.mods == mods && shortcut.fn) {
+            shortcut.fn();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool UI::text_event(const char *text) {
+    if (!text || !*text) return false;
+    if (focused_ < 0 || focused_ >= static_cast<int>(widgets_.size())) return false;
+    Widget &widget = widgets_[static_cast<std::size_t>(focused_)];
+    if (!widget.visible || !widget.enabled ||
+        widget.kind != WidgetKind::TextField) return false;
+
+    for (const char *p = text; *p; ++p) {
+        if (static_cast<unsigned char>(*p) < 32) continue;
+        widget.text.insert(widget.cursor, 1, *p);
+        ++widget.cursor;
+    }
+    widget.changed = true;
+    any_changed_ = true;
+    if (widget.on_change) widget.on_change(widget);
+    return true;
+}
+
+void UI::inject_mouse(const UiInput &input) {
+    pending_mouse_ = input;
+    has_pending_mouse_ = true;
+}
+
+bool UI::inject_key(UiKey key, int mods) {
+    const bool handled = key_event(key, mods, true);
+    key_event(key, mods, false);
+    return handled;
+}
+
+bool UI::inject_text(const char *text) {
+    return text_event(text);
+}
+
+void UI::focus(const char *id) {
+    const int index = find_index(id);
+    focused_ = index;
+}
+
+const char *UI::focused_id() const {
+    if (focused_ < 0 || focused_ >= static_cast<int>(widgets_.size())) return nullptr;
+    return widgets_[static_cast<std::size_t>(focused_)].id.c_str();
+}
+
+bool UI::dragging(const char *id) const {
+    if (captured_ < 0 || captured_ >= static_cast<int>(widgets_.size())) return false;
+    return !id || widgets_[static_cast<std::size_t>(captured_)].id == id;
+}
+
+void UI::handle_text_key(Widget &widget, UiKey key, int mods) {
+    (void)mods;
+    const std::size_t size = widget.text.size();
+    switch (key) {
+    case UiKey::Backspace:
+        if (widget.cursor > 0) {
+            widget.text.erase(widget.cursor - 1, 1);
+            --widget.cursor;
+            widget.changed = true;
+            any_changed_ = true;
+            if (widget.on_change) widget.on_change(widget);
+        }
+        break;
+    case UiKey::Delete:
+        if (widget.cursor < size) {
+            widget.text.erase(widget.cursor, 1);
+            widget.changed = true;
+            any_changed_ = true;
+            if (widget.on_change) widget.on_change(widget);
+        }
+        break;
+    case UiKey::Left:
+        if (widget.cursor > 0) --widget.cursor;
+        break;
+    case UiKey::Right:
+        if (widget.cursor < size) ++widget.cursor;
+        break;
+    case UiKey::Home:
+        widget.cursor = 0;
+        break;
+    case UiKey::End:
+        widget.cursor = size;
+        break;
+    case UiKey::Enter:
+        widget.changed = true;
+        any_changed_ = true;
+        if (widget.on_change) widget.on_change(widget);
+        break;
+    case UiKey::Escape:
+        focus(nullptr);
+        break;
+    default:
+        break;
+    }
+}
+
 bool UI::contains(const Rect &r, float x, float y) {
-    return x >= r.x && y >= r.y && x <= r.x + r.w && y <= r.y + r.h;
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+bool UI::widget_hittable(const Widget &widget) const {
+    if (!widget.visible || !widget.enabled) return false;
+    if (!widget.popup_id.empty()) {
+        if (!popup_open(widget.popup_id.c_str())) return false;
+        if (popups_.empty() || popups_.back().id != widget.popup_id) return false;
+    }
+    if (any_modal_popup() && widget.layer != UiLayer::Popup) return false;
+    return true;
+}
+
+int UI::hit_test(float x, float y) const {
+    int best = -1;
+    for (std::size_t i = 0; i < widgets_.size(); ++i) {
+        const Widget &widget = widgets_[i];
+        if (!widget_hittable(widget)) continue;
+        if (!contains(widget.rect, x, y)) continue;
+        if (best < 0) {
+            best = static_cast<int>(i);
+            continue;
+        }
+        const Widget &current = widgets_[static_cast<std::size_t>(best)];
+        const int best_rank = layer_rank(current.layer);
+        const int rank = layer_rank(widget.layer);
+        if (rank > best_rank || (rank == best_rank && widget.order > current.order)) {
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
 }
 
 void UI::update_slider(Widget &widget, float mouse_x) {
     if (widget.max_value <= widget.min_value) return;
-
     const float span = widget.rect.w > 1.0f ? widget.rect.w : 1.0f;
     float t = (mouse_x - widget.rect.x) / span;
     t = std::max(0.0f, std::min(1.0f, t));
 
     const float next = widget.min_value + t * (widget.max_value - widget.min_value);
     if (std::fabs(next - widget.value) < 0.0001f) return;
-
     widget.value = next;
     widget.changed = true;
+    any_changed_ = true;
+    if (widget.on_change) widget.on_change(widget);
+}
+
+void UI::update_scrollbar(Widget &widget, float mouse_x, float mouse_y) {
+    if (widget.max_value <= widget.min_value) return;
+    float t = 0.0f;
+    if (widget.vertical) {
+        const float span = widget.rect.h > 1.0f ? widget.rect.h : 1.0f;
+        t = (mouse_y - widget.rect.y) / span;
+    } else {
+        const float span = widget.rect.w > 1.0f ? widget.rect.w : 1.0f;
+        t = (mouse_x - widget.rect.x) / span;
+    }
+    t = std::max(0.0f, std::min(1.0f, t));
+    const float next =
+        widget.min_value + t * (widget.max_value - widget.min_value);
+    if (std::fabs(next - widget.value) < 0.0001f) return;
+    widget.value = next;
+    widget.changed = true;
+    any_changed_ = true;
     if (widget.on_change) widget.on_change(widget);
 }
 
 void UI::activate(Widget &widget) {
     widget.changed = true;
+    any_changed_ = true;
 
     switch (widget.kind) {
     case WidgetKind::Toggle:
@@ -234,8 +627,27 @@ void UI::activate(Widget &widget) {
             groups_[static_cast<std::size_t>(widget.group)].selected = widget.option;
         }
         break;
+    case WidgetKind::Menu:
+        if (!widget.popup_id.empty()) {
+            const bool was_open = popup_open(widget.popup_id.c_str());
+            close_popup(widget.popup_id.c_str());
+            if (!was_open) {
+                open_popup(widget.popup_id.c_str(),
+                           rect(widget.rect.x, widget.rect.y + widget.rect.h,
+                                180.0f, 160.0f), false);
+            }
+        }
+        break;
+    case WidgetKind::List:
+        if (widget.selected_item >= 0) {
+            widget.changed = true;
+        }
+        break;
     case WidgetKind::Button:
+    case WidgetKind::IconButton:
     case WidgetKind::Slider:
+    case WidgetKind::TextField:
+    case WidgetKind::ScrollBar:
         break;
     }
 
@@ -244,18 +656,11 @@ void UI::activate(Widget &widget) {
 
 void UI::process_events() {
     int hover_index = -1;
-
-    if (captured_ >= 0 && static_cast<std::size_t>(captured_) < widgets_.size()) {
+    if (captured_ >= 0 && captured_ < static_cast<int>(widgets_.size()) &&
+        widgets_[static_cast<std::size_t>(captured_)].visible) {
         hover_index = captured_;
     } else {
-        for (int i = static_cast<int>(widgets_.size()) - 1; i >= 0; --i) {
-            const Widget &widget = widgets_[static_cast<std::size_t>(i)];
-            if (!widget.visible || !widget.enabled) continue;
-            if (contains(widget.rect, mouse_x_, mouse_y_)) {
-                hover_index = i;
-                break;
-            }
-        }
+        hover_index = hit_test(mouse_x_, mouse_y_);
     }
 
     for (std::size_t i = 0; i < widgets_.size(); ++i) {
@@ -266,134 +671,305 @@ void UI::process_events() {
         Widget &widget = widgets_[static_cast<std::size_t>(hover_index)];
         focused_ = hover_index;
         widget.pressed = true;
+        capture_x_ = mouse_x_;
+        capture_y_ = mouse_y_;
 
-        if (widget.kind == WidgetKind::Slider) {
+        switch (widget.kind) {
+        case WidgetKind::Slider:
+        case WidgetKind::ScrollBar:
             captured_ = hover_index;
-            update_slider(widget, mouse_x_);
+            if (widget.kind == WidgetKind::Slider) update_slider(widget, mouse_x_);
+            else update_scrollbar(widget, mouse_x_, mouse_y_);
+            break;
+        case WidgetKind::List: {
+            const int rows = static_cast<int>(widget.items.size());
+            const int row = rows > 0
+                ? static_cast<int>(std::floor((mouse_y_ - widget.rect.y) / kListRowHeight))
+                : -1;
+            pressed_row_ = row >= 0 && row < rows ? row : -1;
+            break;
+        }
+        case WidgetKind::TextField: {
+            const float t = widget.rect.w > 1.0f
+                ? (mouse_x_ - widget.rect.x) / widget.rect.w : 0.0f;
+            widget.cursor = static_cast<std::size_t>(std::max(
+                0.0f, std::min(static_cast<float>(widget.text.size()),
+                               t * static_cast<float>(widget.text.size()) + 0.5f)));
+            break;
+        }
+        case WidgetKind::Button:
+        case WidgetKind::IconButton:
+        case WidgetKind::Toggle:
+        case WidgetKind::Radio:
+        case WidgetKind::Menu:
+            break;
         }
     } else if (mouse_down_ && captured_ >= 0 &&
-               static_cast<std::size_t>(captured_) < widgets_.size()) {
+               captured_ < static_cast<int>(widgets_.size())) {
         Widget &widget = widgets_[static_cast<std::size_t>(captured_)];
-        if (widget.kind == WidgetKind::Slider) {
-            update_slider(widget, mouse_x_);
+        if (widget.kind == WidgetKind::Slider) update_slider(widget, mouse_x_);
+        else if (widget.kind == WidgetKind::ScrollBar) {
+            update_scrollbar(widget, mouse_x_, mouse_y_);
         }
     }
 
     if (mouse_released_) {
-        int pressed_index = captured_ >= 0 ? captured_ : -1;
-        if (pressed_index < 0) {
-            for (std::size_t i = 0; i < widgets_.size(); ++i) {
-                if (widgets_[i].pressed) {
-                    pressed_index = static_cast<int>(i);
-                    break;
-                }
-            }
-        }
-
+        const int pressed_index = captured_ >= 0 ? captured_ : -1;
         if (pressed_index >= 0) {
             Widget &widget = widgets_[static_cast<std::size_t>(pressed_index)];
-            if (widget.kind != WidgetKind::Slider &&
-                contains(widget.rect, mouse_x_, mouse_y_)) {
+            if (widget.kind == WidgetKind::List && pressed_row_ >= 0) {
+                widget.selected_item = pressed_row_;
+                activate(widget);
+            } else if (widget.kind != WidgetKind::Slider &&
+                       widget.kind != WidgetKind::ScrollBar &&
+                       contains(widget.rect, mouse_x_, mouse_y_)) {
                 activate(widget);
             }
             widget.pressed = false;
+        } else {
+            for (Widget &widget : widgets_) {
+                if (!widget.pressed) continue;
+                widget.pressed = false;
+                if (contains(widget.rect, mouse_x_, mouse_y_)) activate(widget);
+            }
         }
-
         captured_ = -1;
+        pressed_row_ = -1;
     }
 
     if (!mouse_down_) {
-        for (Widget &widget : widgets_) {
-            widget.pressed = false;
+        for (Widget &widget : widgets_) widget.pressed = false;
+    }
+}
+
+void UI::draw_text_centered(Renderer &renderer, const Rect &r,
+                            const char *text, Color color) const {
+    if (!text || !*text) return;
+    const float tw = renderer.text_width(text, FontId::Small);
+    const float th = renderer.text_height(FontId::Small);
+    renderer.text(r.x + (r.w - tw) * 0.5f,
+                  r.y + (r.h - th) * 0.5f, text, color, FontId::Small);
+}
+
+void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
+    const Rect &r = widget.rect;
+    if (r.w <= 0.0f || r.h <= 0.0f) return;
+
+    const Color focus_border =
+        widget.focused ? kThemeAccentBlue : kThemeBgBorder;
+
+    switch (widget.kind) {
+    case WidgetKind::Button:
+    case WidgetKind::Menu: {
+        Color bg = kThemeButton;
+        if (widget.pressed) bg = kThemeButtonActive;
+        else if (widget.hover) bg = kThemeBgLight;
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
+        border(renderer, r, focus_border);
+        draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
+        if (widget.kind == WidgetKind::Menu && r.w > 26.0f) {
+            renderer.rectf(rect(r.x + r.w - 14.0f, r.y + r.h * 0.5f - 2.0f,
+                                6.0f, 2.0f), kThemeTextDim);
         }
+        break;
     }
 
-    for (std::size_t i = 0; i < widgets_.size(); ++i) {
-        widgets_[i].focused = static_cast<int>(i) == focused_;
+    case WidgetKind::IconButton: {
+        Color bg = kThemeButton;
+        if (widget.pressed) bg = kThemeButtonActive;
+        else if (widget.hover) bg = kThemeBgLight;
+        if (widget.value_bool) bg = widget.active_color;
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
+        border(renderer, r, focus_border);
+        const float size = static_cast<float>(widget.icon_size);
+        renderer.icon(widget.icon,
+                      rect(r.x + (r.w - size) * 0.5f,
+                           r.y + (r.h - size) * 0.5f, size, size),
+                      widget.value_bool ? kThemeButtonLight : kThemeText);
+        break;
+    }
+
+    case WidgetKind::Toggle: {
+        Color bg = kThemeButton;
+        if (widget.value_bool) bg = widget.active_color;
+        else if (widget.pressed) bg = kThemeButtonActive;
+        else if (widget.hover) bg = kThemeBgLight;
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
+        border(renderer, r, focus_border);
+        draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
+        break;
+    }
+
+    case WidgetKind::Radio: {
+        Color bg = kThemeButton;
+        if (widget.pressed) bg = kThemeButtonActive;
+        else if (widget.hover) bg = kThemeBgLight;
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
+        border(renderer, r, focus_border);
+
+        const Rect box = rect(r.x + 7.0f, r.y + (r.h - 12.0f) * 0.5f,
+                              12.0f, 12.0f);
+        renderer.rectf_rounded(box, kThemeBgMedium, 1);
+        border(renderer, box, kThemeBgBorder);
+        const bool selected =
+            widget.group >= 0 &&
+            static_cast<std::size_t>(widget.group) < groups_.size() &&
+            groups_[static_cast<std::size_t>(widget.group)].selected == widget.option;
+        if (selected) {
+            renderer.rectf(rect(box.x + 3.0f, box.y + 3.0f, 6.0f, 6.0f),
+                           kThemeAccentBlue);
+        }
+        renderer.text(r.x + 24.0f, r.y + (r.h - renderer.text_height()) * 0.5f,
+                      widget.label.c_str(), kThemeText, FontId::Small);
+        break;
+    }
+
+    case WidgetKind::Slider: {
+        char fmt[16];
+        char value_buf[48];
+        std::snprintf(fmt, sizeof(fmt), "%%.%df", widget.precision);
+        std::snprintf(value_buf, sizeof(value_buf), fmt, widget.value);
+
+        const float span = widget.max_value - widget.min_value;
+        const float t = span > 0.0f
+            ? std::max(0.0f, std::min(1.0f,
+                (widget.value - widget.min_value) / span)) : 0.0f;
+
+        if (widget.compact) {
+            renderer.rectf_rounded(r, kThemeButton, 1);
+            border(renderer, r, focus_border);
+            const float text_y = r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f;
+            const float label_w = renderer.text_width(widget.label.c_str(), FontId::Small);
+            const float value_w = renderer.text_width(value_buf, FontId::Mono);
+            if (!widget.label.empty()) {
+                renderer.text(r.x + 4.0f, text_y, widget.label.c_str(),
+                              kThemeTextDim, FontId::Small);
+            }
+            if (r.w > label_w + value_w + 12.0f) {
+                renderer.text(r.x + r.w - value_w - 4.0f, text_y, value_buf,
+                              kThemeText, FontId::Mono);
+            }
+            const Rect track = rect(r.x + 4.0f, r.y + r.h - 5.0f,
+                                    std::max(1.0f, r.w - 8.0f), 3.0f);
+            renderer.rectf(track, kThemeBgMedium);
+            renderer.rectf(rect(track.x, track.y,
+                                std::max(0.0f, track.w * t), track.h),
+                           kThemeSliderFill);
+            renderer.rectf(rect(track.x + track.w * t - 2.0f, track.y - 2.0f,
+                                4.0f, track.h + 4.0f), kThemeSliderThumb);
+            break;
+        }
+
+        renderer.rectf_rounded(r, kThemeButton, kUiCornerRadius);
+        border(renderer, r, focus_border);
+        renderer.text(r.x + 8.0f, r.y + 5.0f, widget.label.c_str(),
+                      kThemeTextDim, FontId::Small);
+        const float vw = renderer.text_width(value_buf, FontId::Mono);
+        renderer.text(r.x + r.w - vw - 8.0f, r.y + 5.0f, value_buf,
+                      kThemeText, FontId::Mono);
+
+        const Rect track = rect(r.x + 8.0f, r.y + r.h - 13.0f,
+                                std::max(1.0f, r.w - 16.0f), 7.0f);
+        renderer.rectf_rounded(track, kThemeBgMedium, 1);
+        border(renderer, track, kThemeBgBorder);
+        renderer.rectf(rect(track.x + 1.0f, track.y + 1.0f,
+                            std::max(0.0f, (track.w - 2.0f) * t), track.h - 2.0f),
+                       kThemeSliderFill);
+        renderer.rectf(rect(track.x + track.w * t - 4.0f, track.y - 4.0f,
+                            8.0f, track.h + 8.0f), kThemeSliderThumb);
+        break;
+    }
+
+    case WidgetKind::TextField: {
+        renderer.rectf_rounded(r, widget.focused ? kThemeButtonLight : kThemeButton,
+                               kUiCornerRadius);
+        border(renderer, r, focus_border);
+        renderer.text(r.x + 6.0f, r.y + (r.h - renderer.text_height()) * 0.5f,
+                      widget.text.c_str(), kThemeText, FontId::Mono);
+        if (widget.focused) {
+            const std::string prefix = widget.text.substr(0, widget.cursor);
+            const float caret_x = r.x + 6.0f +
+                renderer.text_width(prefix.c_str(), FontId::Mono);
+            renderer.rectf(rect(caret_x, r.y + 5.0f, 1.0f, r.h - 10.0f),
+                           kThemeAccentBlue);
+        }
+        break;
+    }
+
+    case WidgetKind::List: {
+        renderer.rectf_rounded(r, kThemeDropdownBg, kUiCornerRadius);
+        border(renderer, r, kThemeBgBorder);
+        const float row_h = kListRowHeight;
+        for (std::size_t i = 0; i < widget.items.size(); ++i) {
+            const float y = r.y + static_cast<float>(i) * row_h;
+            if (y + row_h > r.y + r.h) break;
+            Color row_bg = rgba(0.0f, 0.0f, 0.0f, 0.0f);
+            const int row = static_cast<int>(i);
+            if (row == widget.selected_item) row_bg = kThemeDropdownFocus;
+            else if (row == pressed_row_ && widget.pressed) row_bg = kThemeDropdownHover;
+            else if (widget.hover &&
+                     contains(rect(r.x, y, r.w, row_h), mouse_x_, mouse_y_)) {
+                row_bg = kThemeDropdownHover;
+            }
+            if (row_bg.a > 0.0f) renderer.rectf(rect(r.x + 1.0f, y, r.w - 2.0f, row_h), row_bg);
+            renderer.text(r.x + 8.0f, y + (row_h - renderer.text_height()) * 0.5f,
+                          widget.items[i].c_str(), kThemeText, FontId::Small);
+        }
+        break;
+    }
+
+    case WidgetKind::ScrollBar: {
+        renderer.rectf_rounded(r, kThemeBgMedium, 1);
+        const float span = widget.max_value - widget.min_value;
+        const float t = span > 0.0f
+            ? std::max(0.0f, std::min(1.0f,
+                (widget.value - widget.min_value) / span)) : 0.0f;
+        if (widget.vertical) {
+            const float thumb_h = std::max(18.0f, r.h * widget.visible_ratio);
+            const float y = r.y + (r.h - thumb_h) * t;
+            renderer.rectf_rounded(rect(r.x + 2.0f, y, r.w - 4.0f, thumb_h),
+                                   widget.hover || widget.pressed
+                                       ? kThemeBgLight : kThemeBgBorder, 1);
+        } else {
+            const float thumb_w = std::max(36.0f, r.w * widget.visible_ratio);
+            const float x = r.x + (r.w - thumb_w) * t;
+            renderer.rectf_rounded(rect(x, r.y + 2.0f, thumb_w, r.h - 4.0f),
+                                   widget.hover || widget.pressed
+                                       ? kThemeBgLight : kThemeBgBorder, 1);
+        }
+        break;
+    }
     }
 }
 
 void UI::draw(Renderer &renderer) const {
-    for (const Widget &widget : widgets_) {
+    if (any_modal_popup() && screen_rect_.w > 0.0f && screen_rect_.h > 0.0f) {
+        renderer.rectf(screen_rect_, kThemeBackdrop);
+    }
+
+    for (const Popup &popup : popups_) {
+        if (popup.rect.w <= 0.0f || popup.rect.h <= 0.0f) continue;
+        renderer.rectf(rect(popup.rect.x + 3.0f, popup.rect.y + 3.0f,
+                            popup.rect.w, popup.rect.h), kThemeShadow);
+        renderer.rectf_rounded(popup.rect, kThemeDropdownBg, 2);
+        border(renderer, popup.rect, kThemeBgBorder);
+    }
+
+    std::vector<std::size_t> order;
+    order.reserve(widgets_.size());
+    for (std::size_t i = 0; i < widgets_.size(); ++i) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(),
+                     [this](std::size_t a, std::size_t b) {
+        const Widget &wa = widgets_[a];
+        const Widget &wb = widgets_[b];
+        if (wa.layer != wb.layer) return layer_rank(wa.layer) < layer_rank(wb.layer);
+        return wa.order < wb.order;
+    });
+
+    for (std::size_t index : order) {
+        const Widget &widget = widgets_[index];
         if (!widget.visible) continue;
-
-        const Rect &r = widget.rect;
-        Color bg = kWidgetBg;
-        if (widget.pressed) bg = kWidgetPressed;
-        else if (widget.hover) bg = kWidgetHover;
-
-        switch (widget.kind) {
-        case WidgetKind::Button: {
-            renderer.rectf(r, bg);
-            border(renderer, r, widget.focused ? kWidgetFocus : kWidgetBorder);
-            const float tw = text_width(widget.label.c_str(), 1);
-            renderer.text(r.x + (r.w - tw) * 0.5f,
-                          r.y + (r.h - 7.0f) * 0.5f,
-                          widget.label.c_str(), kText, 1);
-            break;
-        }
-
-        case WidgetKind::Toggle: {
-            renderer.rectf(r, bg);
-            border(renderer, r, widget.focused ? kWidgetFocus : kWidgetBorder);
-
-            const Rect box = rect(r.x + 8.0f, r.y + (r.h - 16.0f) * 0.5f, 16.0f, 16.0f);
-            renderer.rectf(box, kTrack);
-            border(renderer, box, kWidgetBorder);
-            if (widget.value_bool) {
-                renderer.rectf(rect(box.x + 4.0f, box.y + 4.0f, 8.0f, 8.0f), kAccent);
-            }
-
-            renderer.text(r.x + 32.0f, r.y + (r.h - 7.0f) * 0.5f,
-                          widget.label.c_str(), kText, 1);
-            break;
-        }
-
-        case WidgetKind::Slider: {
-            renderer.rectf(r, bg);
-            border(renderer, r, widget.focused ? kWidgetFocus : kWidgetBorder);
-
-            renderer.text(r.x + 8.0f, r.y + 5.0f, widget.label.c_str(), kTextDim, 1);
-
-            char value_buf[32];
-            std::snprintf(value_buf, sizeof(value_buf), "%.0f", widget.value);
-            const float vw = text_width(value_buf, 1);
-            renderer.text(r.x + r.w - vw - 8.0f, r.y + 5.0f, value_buf, kText, 1);
-
-            const Rect track = rect(r.x + 8.0f, r.y + r.h - 11.0f, r.w - 16.0f, 5.0f);
-            renderer.rectf(track, kTrack);
-
-            const float span = widget.max_value - widget.min_value;
-            const float t = span > 0.0f
-                ? std::max(0.0f, std::min(1.0f, (widget.value - widget.min_value) / span))
-                : 0.0f;
-            renderer.rectf(rect(track.x, track.y, track.w * t, track.h), kAccent);
-
-            const float knob_x = track.x + track.w * t - 5.0f;
-            renderer.rectf(rect(knob_x, track.y - 5.0f, 10.0f, 15.0f), kKnob);
-            break;
-        }
-
-        case WidgetKind::Radio: {
-            const bool selected = widget.group >= 0 &&
-                static_cast<std::size_t>(widget.group) < groups_.size() &&
-                groups_[static_cast<std::size_t>(widget.group)].selected == widget.option;
-
-            renderer.rectf(r, bg);
-            border(renderer, r, widget.focused ? kWidgetFocus : kWidgetBorder);
-
-            const Rect box = rect(r.x + 7.0f, r.y + (r.h - 14.0f) * 0.5f, 14.0f, 14.0f);
-            renderer.rectf(box, kTrack);
-            border(renderer, box, kWidgetBorder);
-            if (selected) {
-                renderer.rectf(rect(box.x + 4.0f, box.y + 4.0f, 6.0f, 6.0f), kAccent);
-            }
-
-            renderer.text(r.x + 28.0f, r.y + (r.h - 7.0f) * 0.5f,
-                          widget.label.c_str(), kText, 1);
-            break;
-        }
-        }
+        draw_widget(renderer, widget);
     }
 }
 

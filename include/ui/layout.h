@@ -2,18 +2,18 @@
 #define NW_LAYOUT_H
 
 #include "render/renderer.h"
+#include "ui/theme.h"
 
 namespace nw {
 
-inline float toolbar_height() { return 56.0f; }
-inline float ruler_height() { return 28.0f; }
-inline float meter_height() { return 120.0f; }
+inline float toolbar_height() { return kTransportHeight; }
+inline float ruler_height() { return kTimelineHeight; }
+inline float meter_height() { return kMasterStripHeight; }
 
 struct Layout {
     int width = 0;
     int height = 0;
-    float header_width = 176.0f;
-    float panel_width = 260.0f;
+    float sidebar_width = kSidebarWidth;
 
     Rect toolbar{};
     Rect corner{};
@@ -22,6 +22,9 @@ struct Layout {
     Rect arrange{};
     Rect panel{};
     Rect meters{};
+    Rect master{};
+    Rect hscrollbar{};
+    Rect file_browser{};
 };
 
 Layout compute_layout(int width, int height);

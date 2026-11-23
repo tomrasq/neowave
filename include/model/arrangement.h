@@ -25,10 +25,18 @@ struct Track {
 struct Clip {
     std::uint64_t id = 0;
     int track = 0;
+    ClipKind kind = ClipKind::Audio;
     float start_beat = 0.0f;
     float length_beats = 4.0f;
+    float offset_beats = 0.0f;
     int seed = 0;
     bool selected = false;
+
+    /* Copied from the immutable project model when the static layer is built,
+     * so cached waveform drawing never touches model memory from the UI. */
+    PeakBuffer peaks;
+    PeakBuffer peaks_r;
+    std::vector<MidiNote> notes;
 };
 
 class Arrangement {
@@ -54,6 +62,8 @@ public:
 
     float scroll_beats() const { return scroll_beats_; }
     void set_scroll_beats(float value);
+    float visible_beats(int view_width) const;
+    float max_scroll_beats(int view_width) const;
 
     bool grid_visible() const { return grid_visible_; }
     void set_grid_visible(bool value) { grid_visible_ = value; }
@@ -62,14 +72,14 @@ public:
     void set_view_mode(int value) { view_mode_ = value; }
 
     float total_beats() const { return total_beats_; }
-    float track_height() const { return 66.0f; }
+    float track_height() const { return kTrackHeight; }
 
 private:
     std::vector<Track> tracks_;
     std::vector<Clip> clips_;
     double tempo_ = DEFAULT_TEMPO;
     float total_beats_ = 64.0f;
-    float pixels_per_beat_ = 36.0f;
+    float pixels_per_beat_ = 100.0f;
     float scroll_beats_ = 0.0f;
     bool grid_visible_ = true;
     int view_mode_ = 0;

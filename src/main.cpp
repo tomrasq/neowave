@@ -15,10 +15,12 @@
 #include "io/project_io.h"
 #include "model/arrangement.h"
 #include "model/project.h"
+#include "render/assets.h"
 #include "render/fbo_cache.h"
 #include "render/renderer.h"
 #include "ui/layout.h"
 #include "ui/overlay.h"
+#include "ui/theme.h"
 #include "ui/ui.h"
 
 namespace {
@@ -44,6 +46,7 @@ struct App {
     double last_time = 0.0;
     bool prev_mouse_down = false;
     bool static_dirty = true;
+    bool recording = false;
     bool ruler_scrubbing = false;
     bool rubber_band_active = false;
     float rubber_start_x = 0.0f;
@@ -86,6 +89,9 @@ ClipModel make_tone_clip(ProjectModel *project, double start, double duration,
 ProjectModel make_demo_project() {
     ProjectModel project;
     project.tempo = 120.0;
+    project.loop.enabled = true;
+    project.loop.left = 0.0;
+    project.loop.right = 8.0;
 
     const char *names[] = {"DRUMS", "BASS", "KEYS", "LEAD"};
     const double frequencies[] = {110.0, 165.0, 330.0, 523.25};
@@ -135,11 +141,51 @@ void cancel_active_gestures(App &app) {
 }
 
 bool point_in(const Rect &r, float x, float y) {
-    return x >= r.x && y <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
 }
 
 float clampf(float value, float low, float high) {
     return std::max(low, std::min(high, value));
+}
+
+constexpr float kMinVolumeDb = -60.0f;
+constexpr float kMaxVolumeDb = 6.0f;
+
+float gain_to_db(float gain) {
+    if (!(gain > 0.0f)) return kMinVolumeDb;
+    const float db = 20.0f * std::log10(gain);
+    return clampf(db, kMinVolumeDb, kMaxVolumeDb);
+}
+
+float db_to_gain(float db) {
+    if (db <= kMinVolumeDb) return 0.0f;
+    return std::pow(10.0f, clampf(db, kMinVolumeDb, kMaxVolumeDb) / 20.0f);
+}
+
+TrackModel *find_track_model(App &app, StableId track_id) {
+    for (TrackModel &track : app.project.tracks) {
+        if (track.id == track_id) return &track;
+    }
+    return nullptr;
+}
+
+void publish_project(App &app) {
+    std::string error;
+    if (app.bridge && !app.bridge->publish(app.project, &error)) {
+        std::fprintf(stderr, "Could not publish audio snapshot: %s\n",
+                     error.c_str());
+    }
+    app.static_dirty = true;
+}
+
+void set_track_mix(App &app, StableId track_id, const TrackMix &mix) {
+    apply_edit_flags(app, app.editor->set_track_mix(track_id, mix));
+}
+
+void set_master_volume(App &app, float db) {
+    MasterMix mix = master_mix_of(app.project.master);
+    mix.volume = db_to_gain(db);
+    apply_edit_flags(app, app.editor->set_master_mix(mix));
 }
 
 float beat_at_x(const App &app, float x) {
@@ -238,6 +284,105 @@ void finish_rubber_band(App &app) {
     app.static_dirty = true;
 }
 
+UiKey ui_key_from_glfw(int key) {
+    switch (key) {
+    case GLFW_KEY_SPACE: return UiKey::Space;
+    case GLFW_KEY_BACKSPACE: return UiKey::Backspace;
+    case GLFW_KEY_DELETE: return UiKey::Delete;
+    case GLFW_KEY_LEFT: return UiKey::Left;
+    case GLFW_KEY_RIGHT: return UiKey::Right;
+    case GLFW_KEY_HOME: return UiKey::Home;
+    case GLFW_KEY_END: return UiKey::End;
+    case GLFW_KEY_ENTER:
+    case GLFW_KEY_KP_ENTER: return UiKey::Enter;
+    case GLFW_KEY_ESCAPE: return UiKey::Escape;
+    case GLFW_KEY_TAB: return UiKey::Tab;
+    default: break;
+    }
+    if (key >= GLFW_KEY_A && key <= GLFW_KEY_Z) {
+        return static_cast<UiKey>(key);
+    }
+    return UiKey::Unknown;
+}
+
+int ui_mods_from_glfw(int mods) {
+    int result = 0;
+    if (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SUPER)) result |= kUiModCtrl;
+    if (mods & GLFW_MOD_SHIFT) result |= kUiModShift;
+    if (mods & GLFW_MOD_ALT) result |= kUiModAlt;
+    return result;
+}
+
+void bind_ui_shortcuts(App &app) {
+    UI &ui = app.ui;
+    Editor &editor = *app.editor;
+    const int ctrl = kUiModCtrl;
+    const int ctrl_shift = kUiModCtrl | kUiModShift;
+
+    ui.bind_shortcut("transport.play", UiKey::Space, 0, [&app]() {
+        const bool playing = nw_audio_playing(app.audio) == 0;
+        nw_audio_set_playing(app.audio, playing ? 1 : 0);
+    });
+    ui.bind_shortcut("transport.reset", UiKey::R, 0,
+                     [&app]() { nw_audio_reset(app.audio); });
+    ui.bind_shortcut("ui.close_popup", UiKey::Escape, 0,
+                     [&app]() { app.ui.close_top_popup(); });
+    ui.bind_shortcut("edit.undo", UiKey::Z, ctrl, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.undo());
+    });
+    ui.bind_shortcut("edit.redo", UiKey::Z, ctrl_shift, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.redo());
+    });
+    ui.bind_shortcut("edit.redo.y", UiKey::Y, ctrl, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.redo());
+    });
+    ui.bind_shortcut("edit.select_all", UiKey::A, ctrl, [&app, &editor]() {
+        cancel_active_gestures(app);
+        editor.select_all();
+        app.static_dirty = true;
+    });
+    ui.bind_shortcut("edit.copy", UiKey::C, ctrl,
+                     [&editor]() { editor.copy_selected(); });
+    ui.bind_shortcut("edit.cut", UiKey::X, ctrl, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.cut_selected());
+    });
+    ui.bind_shortcut("edit.paste", UiKey::V, ctrl, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.paste(nw_audio_time(app.audio)));
+    });
+    ui.bind_shortcut("edit.duplicate", UiKey::D, ctrl, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.duplicate_selected());
+    });
+    auto delete_selected = [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app, editor.delete_selected());
+    };
+    ui.bind_shortcut("edit.delete", UiKey::Delete, 0, delete_selected);
+    ui.bind_shortcut("edit.backspace", UiKey::Backspace, 0, delete_selected);
+    ui.bind_shortcut("edit.split", UiKey::S, 0, [&app, &editor]() {
+        cancel_active_gestures(app);
+        apply_edit_flags(app,
+                         editor.split_selected_at(nw_audio_time(app.audio)));
+    });
+    ui.bind_shortcut("edit.snap", UiKey::G, 0,
+                     [&editor]() { editor.snap().enabled = !editor.snap().enabled; });
+    ui.bind_shortcut("edit.bounce", UiKey::B, 0, [&app, &editor]() {
+        cancel_active_gestures(app);
+        std::string error;
+        const EditFlags flags = editor.bounce_selected_midi_clip(
+            nw_audio_sample_rate(app.audio), &error);
+        if (!error.empty()) {
+            std::fprintf(stderr, "Bounce failed: %s\n", error.c_str());
+        }
+        apply_edit_flags(app, flags);
+    });
+}
+
 void key_callback(GLFWwindow *window, int key, int scancode, int action,
                   int mods) {
     (void)scancode;
@@ -246,94 +391,23 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
     App *app = app_from_window(window);
     if (!app || !app->audio || !app->editor) return;
     Editor &editor = *app->editor;
-    const bool press = action == GLFW_PRESS;
-    const bool ctrl = (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SUPER)) != 0;
-    const bool shift = (mods & GLFW_MOD_SHIFT) != 0;
     const bool alt = (mods & GLFW_MOD_ALT) != 0;
 
     if (key == GLFW_KEY_ESCAPE) {
+        if (app->ui.any_popup_open()) {
+            app->ui.close_top_popup();
+            return;
+        }
         cancel_active_gestures(*app);
         glfwSetWindowShouldClose(window, GLFW_TRUE);
         return;
     }
 
-    if (press && ctrl) {
-        switch (key) {
-        case GLFW_KEY_Z:
-            cancel_active_gestures(*app);
-            if (shift) apply_edit_flags(*app, editor.redo());
-            else apply_edit_flags(*app, editor.undo());
-            return;
-        case GLFW_KEY_Y:
-            cancel_active_gestures(*app);
-            apply_edit_flags(*app, editor.redo());
-            return;
-        case GLFW_KEY_A:
-            cancel_active_gestures(*app);
-            editor.select_all();
-            app->static_dirty = true;
-            return;
-        case GLFW_KEY_C:
-            editor.copy_selected();
-            return;
-        case GLFW_KEY_X:
-            cancel_active_gestures(*app);
-            apply_edit_flags(*app, editor.cut_selected());
-            return;
-        case GLFW_KEY_V:
-            cancel_active_gestures(*app);
-            apply_edit_flags(*app, editor.paste(nw_audio_time(app->audio)));
-            return;
-        case GLFW_KEY_D:
-            cancel_active_gestures(*app);
-            apply_edit_flags(*app, editor.duplicate_selected());
-            return;
-        default:
-            break;
-        }
-    }
-
-    if (press) {
-        switch (key) {
-        case GLFW_KEY_SPACE: {
-            const bool playing = nw_audio_playing(app->audio) == 0;
-            nw_audio_set_playing(app->audio, playing ? 1 : 0);
-            app->ui.set_toggle("play", playing);
-            return;
-        }
-        case GLFW_KEY_R:
-            nw_audio_reset(app->audio);
-            return;
-        case GLFW_KEY_DELETE:
-        case GLFW_KEY_BACKSPACE:
-            cancel_active_gestures(*app);
-            apply_edit_flags(*app, editor.delete_selected());
-            return;
-        case GLFW_KEY_S:
-            if (!ctrl) {
-                cancel_active_gestures(*app);
-                apply_edit_flags(*app,
-                                 editor.split_selected_at(nw_audio_time(app->audio)));
-            }
-            return;
-        case GLFW_KEY_G:
-            if (!ctrl) editor.snap().enabled = !editor.snap().enabled;
-            return;
-        case GLFW_KEY_B:
-            if (!ctrl) {
-                cancel_active_gestures(*app);
-                std::string error;
-                const EditFlags flags = editor.bounce_selected_midi_clip(
-                    nw_audio_sample_rate(app->audio), &error);
-                if (!error.empty()) {
-                    std::fprintf(stderr, "Bounce failed: %s\n", error.c_str());
-                }
-                apply_edit_flags(*app, flags);
-            }
-            return;
-        default:
-            break;
-        }
+    const UiKey ui_key = ui_key_from_glfw(key);
+    if (ui_key != UiKey::Unknown &&
+        app->ui.key_event(ui_key, ui_mods_from_glfw(mods),
+                          action == GLFW_PRESS)) {
+        return;
     }
 
     if (key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT) {
@@ -349,6 +423,14 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
             app->static_dirty = true;
         }
     }
+}
+
+void char_callback(GLFWwindow *window, unsigned int codepoint) {
+    App *app = app_from_window(window);
+    if (!app) return;
+    if (codepoint > 127) return;
+    const char text[2] = {static_cast<char>(codepoint), '\0'};
+    app->ui.text_event(text);
 }
 
 void setup_projection(int width, int height) {
@@ -369,65 +451,353 @@ void declare_ui(App &app) {
     UI &ui = app.ui;
     Arrangement &arr = app.arrangement;
     Editor &editor = *app.editor;
-    const Rect &panel = app.layout.panel;
-    const float w = panel.w - 32.0f;
-    const float x = panel.x + 16.0f;
-    float y = toolbar_height() + meter_height() + 24.0f;
-    const float gap = 12.0f;
-    const float h = 34.0f;
+    const Rect &toolbar = app.layout.toolbar;
+    const Rect &master = app.layout.master;
+
+    ui.set_screen_rect(rect(0.0f, 0.0f,
+                            static_cast<float>(app.fb_width),
+                            static_cast<float>(app.fb_height)));
+
+    const Rect &headers = app.layout.track_headers;
+    const float sidebar_w = headers.w;
+    const float track_step = arr.track_height();
+    const std::vector<std::string> input_sources = {
+        "<Select Input>", "Input 1", "Input 2", "Input 3", "Bus 1",
+    };
+
+    auto fx_item_labels = [](const std::vector<FxEntry> &chain) {
+        std::vector<std::string> items;
+        if (chain.empty()) {
+            items.push_back("No FX inserted");
+            return items;
+        }
+        for (const FxEntry &fx : chain) {
+            items.push_back(fx.plugin_uri.empty() ? "<Unnamed plugin>"
+                                                  : fx.plugin_uri);
+        }
+        items.push_back("<Add FX...>");
+        return items;
+    };
+
+    ui.begin_layer(UiLayer::Sidebar);
+    for (int i = 0; i < arr.track_count(); ++i) {
+        const StableId track_id = arr.track_id(i);
+        const float row_y = headers.y + static_cast<float>(i) * track_step;
+        const float row_h = std::min(track_step, headers.y + headers.h - row_y);
+        if (row_h < 24.0f) continue;
+
+        TrackModel *track = find_track_model(app, track_id);
+        if (!track) continue;
+
+        const std::string key = std::to_string(track_id);
+        const std::string fx_id = "track.fx." + key;
+        const std::string fx_popup = "track.fx.popup." + key;
+        const std::string solo_id = "track.solo." + key;
+        const std::string mute_id = "track.mute." + key;
+        const std::string arm_id = "track.arm." + key;
+        const std::string input_id = "track.input." + key;
+        const std::string input_popup = "track.input.popup." + key;
+        const std::string input_list_id = "track.input.list." + key;
+        const std::string pan_id = "track.pan." + key;
+        const std::string vol_id = "track.vol." + key;
+
+        const float button_size = 24.0f;
+        const float button_gap = 6.0f;
+        const float button_w = button_size * 4.0f + button_gap * 3.0f;
+        const float button_x = headers.x + sidebar_w - 12.0f - button_w;
+        const float button_y = row_y + 8.0f;
+
+        if (sidebar_w >= 150.0f) {
+            ui.menu(fx_id.c_str(), "FX",
+                    rect(button_x, button_y, button_size, button_size),
+                    fx_popup.c_str());
+            ui.toggle(solo_id.c_str(), "S",
+                      rect(button_x + button_size + button_gap, button_y,
+                           button_size, button_size),
+                      track->solo, kThemeSoloActive,
+                      [&app, track_id](Widget &widget) {
+                          TrackModel *model = find_track_model(app, track_id);
+                          if (!model) return;
+                          TrackMix mix = track_mix_of(*model);
+                          mix.solo = widget.value_bool;
+                          set_track_mix(app, track_id, mix);
+                      });
+            ui.toggle(mute_id.c_str(), "M",
+                      rect(button_x + (button_size + button_gap) * 2.0f,
+                           button_y, button_size, button_size),
+                      track->muted, kThemeMuteActive,
+                      [&app, track_id](Widget &widget) {
+                          TrackModel *model = find_track_model(app, track_id);
+                          if (!model) return;
+                          TrackMix mix = track_mix_of(*model);
+                          mix.muted = widget.value_bool;
+                          set_track_mix(app, track_id, mix);
+                      });
+            ui.icon_button(arm_id.c_str(), IconId::Record,
+                           rect(button_x + (button_size + button_gap) * 3.0f,
+                                button_y, button_size, button_size),
+                           [&app, track_id](Widget &) {
+                               TrackModel *model = find_track_model(app, track_id);
+                               if (!model) return;
+                               model->record_armed = !model->record_armed;
+                               publish_project(app);
+                           });
+            if (Widget *widget = ui.find(arm_id.c_str())) {
+                widget->value_bool = track->record_armed;
+                widget->active_color = kThemeAccentRed;
+                widget->icon_size = 12;
+            }
+
+            if (ui.popup_open(fx_popup.c_str())) {
+                const Rect popup = rect(button_x - 24.0f, button_y + button_size + 4.0f,
+                                        std::max(160.0f, sidebar_w - 24.0f), 120.0f);
+                ui.begin_popup(fx_popup.c_str(), popup);
+                const std::vector<std::string> items = fx_item_labels(track->fx_chain);
+                const std::string list_id = fx_id + ".list";
+                ui.list(list_id.c_str(), items, 0,
+                        rect(popup.x + 4.0f, popup.y + 4.0f,
+                             popup.w - 8.0f, popup.h - 8.0f),
+                        [&app, fx_popup](Widget &) {
+                            app.ui.close_popup(fx_popup.c_str());
+                        });
+                ui.end_popup();
+            }
+        }
+
+        if (row_h >= 80.0f && sidebar_w >= 150.0f) {
+            const std::string display = track->input_source_name.empty()
+                ? "<Select Input>" : track->input_source_name;
+            ui.menu(input_id.c_str(), display.c_str(),
+                    rect(headers.x + 12.0f, row_y + 48.0f,
+                         sidebar_w - 24.0f, 28.0f),
+                    input_popup.c_str());
+
+            if (ui.popup_open(input_popup.c_str())) {
+                const Rect popup = rect(headers.x + 12.0f, row_y + 76.0f,
+                                        sidebar_w - 24.0f, 120.0f);
+                ui.begin_popup(input_popup.c_str(), popup);
+                int selected = -1;
+                for (std::size_t s = 0; s < input_sources.size(); ++s) {
+                    if (input_sources[s] == display) selected = static_cast<int>(s);
+                }
+                ui.list(input_list_id.c_str(), input_sources, selected,
+                        rect(popup.x + 4.0f, popup.y + 4.0f,
+                             popup.w - 8.0f, popup.h - 8.0f),
+                        [&app, track_id, input_popup](Widget &widget) {
+                            if (widget.selected_item >= 0) {
+                                const std::size_t item =
+                                    static_cast<std::size_t>(widget.selected_item);
+                                static const char *const names[] = {
+                                    "<Select Input>", "Input 1", "Input 2",
+                                    "Input 3", "Bus 1",
+                                };
+                                if (item < sizeof(names) / sizeof(names[0])) {
+                                    TrackModel *model = find_track_model(app, track_id);
+                                    if (model) {
+                                        model->input_source_name = names[item];
+                                        publish_project(app);
+                                    }
+                                }
+                            }
+                            app.ui.close_popup(input_popup.c_str());
+                        });
+                ui.end_popup();
+            }
+        }
+
+        if (row_h >= 110.0f && sidebar_w >= 150.0f) {
+            const float control_x = headers.x + 12.0f;
+            const float control_w = sidebar_w - 24.0f;
+            ui.slider(pan_id.c_str(), "Pan",
+                      rect(control_x, row_y + row_h - 52.0f, control_w, 12.0f),
+                      -1.0f, 1.0f, track->pan,
+                      [&app, track_id](Widget &widget) {
+                          TrackModel *model = find_track_model(app, track_id);
+                          if (!model) return;
+                          TrackMix mix = track_mix_of(*model);
+                          mix.pan = widget.value;
+                          set_track_mix(app, track_id, mix);
+                      }, true, 2);
+            ui.slider(vol_id.c_str(), "Vol",
+                      rect(control_x, row_y + row_h - 30.0f, control_w, 12.0f),
+                      kMinVolumeDb, kMaxVolumeDb, gain_to_db(track->volume),
+                      [&app, track_id](Widget &widget) {
+                          TrackModel *model = find_track_model(app, track_id);
+                          if (!model) return;
+                          TrackMix mix = track_mix_of(*model);
+                          mix.volume = db_to_gain(widget.value);
+                          set_track_mix(app, track_id, mix);
+                      }, true, 1);
+        }
+    }
+
+    const std::string master_fx_id = "master.fx";
+    const std::string master_fx_popup = "master.fx.popup";
+    const std::string master_vol_id = "master.volume";
+    if (sidebar_w >= 150.0f) {
+        ui.menu(master_fx_id.c_str(), "FX",
+                rect(headers.x + sidebar_w - 36.0f, master.y + 8.0f,
+                     24.0f, 24.0f),
+                master_fx_popup.c_str());
+        if (ui.popup_open(master_fx_popup.c_str())) {
+            const Rect popup = rect(headers.x + sidebar_w - 196.0f,
+                                    master.y + 36.0f, 184.0f, 120.0f);
+            ui.begin_popup(master_fx_popup.c_str(), popup);
+            const std::vector<std::string> items = fx_item_labels(app.project.master.fx_chain);
+            ui.list("master.fx.list", items, 0,
+                    rect(popup.x + 4.0f, popup.y + 4.0f,
+                         popup.w - 8.0f, popup.h - 8.0f),
+                    [&app, master_fx_popup](Widget &) {
+                        app.ui.close_popup(master_fx_popup.c_str());
+                    });
+            ui.end_popup();
+        }
+        ui.slider(master_vol_id.c_str(), "Vol",
+                  rect(headers.x + 12.0f, master.y + 42.0f,
+                       sidebar_w - 24.0f, 20.0f),
+                  kMinVolumeDb, kMaxVolumeDb,
+                  gain_to_db(app.project.master.volume),
+                  [&app](Widget &widget) {
+                      set_master_volume(app, widget.value);
+                  }, true, 1);
+    }
+
+    const Rect &hs = app.layout.hscrollbar;
+    const float scroll_max = arr.max_scroll_beats(static_cast<int>(hs.w));
+    const float visible_ratio = arr.total_beats() > 0.0f
+        ? arr.visible_beats(static_cast<int>(hs.w)) / arr.total_beats()
+        : 1.0f;
+    ui.scrollbar("arrange.hscroll", hs, arr.scroll_beats(), 0.0f, scroll_max,
+                 false,
+                 [&app](Widget &widget) {
+                     app.arrangement.set_scroll_beats(widget.value);
+                     app.static_dirty = true;
+                 }, visible_ratio);
+    ui.end_layer();
 
     const bool playing = nw_audio_playing(app.audio) != 0;
+    const float icon_size = 28.0f;
+    const float icon_y = toolbar.y + (toolbar.h - icon_size) * 0.5f;
+    float x = 14.0f + std::min(210.0f, toolbar.w * 0.34f) + 10.0f;
 
-    ui.button("play", playing ? "PAUSE" : "PLAY", rect(x, y, w, h),
-              [&app](Widget &) {
-                  const bool next = nw_audio_playing(app.audio) == 0;
-                  nw_audio_set_playing(app.audio, next ? 1 : 0);
-              });
-    y += h + gap;
+    auto add_transport_icon = [&](const char *id, IconId icon, bool active,
+                                  Color active_color,
+                                  std::function<void(Widget &)> on_change) {
+        ui.icon_button(id, icon, rect(x, icon_y, icon_size, icon_size),
+                       std::move(on_change));
+        if (Widget *widget = ui.find(id)) {
+            widget->value_bool = active;
+            widget->active_color = active_color;
+        }
+        x += icon_size + 4.0f;
+    };
 
-    ui.toggle("grid", "GRID", rect(x, y, w, h), arr.grid_visible(),
-              [&app](Widget &widget) {
+    add_transport_icon("transport.play", IconId::Play, playing,
+                       kThemeAccentGreen, [&app](Widget &) {
+                           const bool next = nw_audio_playing(app.audio) == 0;
+                           nw_audio_set_playing(app.audio, next ? 1 : 0);
+                       });
+    add_transport_icon("transport.stop", IconId::Stop, false, kThemeAccent,
+                       [&app](Widget &) {
+                           nw_audio_set_playing(app.audio, 0);
+                           nw_audio_reset(app.audio);
+                       });
+    add_transport_icon("transport.record", IconId::Record, app.recording,
+                       kThemeAccentRed, [&app](Widget &) {
+                           app.recording = !app.recording;
+                       });
+    add_transport_icon("transport.loop", IconId::Loop,
+                       app.project.loop.enabled, kThemeAccentBlue,
+                       [&app](Widget &widget) {
+                           app.project.loop.enabled = widget.value_bool;
+                           std::string error;
+                           if (app.bridge) app.bridge->publish(app.project, &error);
+                           app.static_dirty = true;
+                       });
+
+    if (toolbar.w > 900.0f) {
+        ui.button("undo", "UNDO",
+                  rect(toolbar.w - 194.0f, icon_y, 60.0f, icon_size),
+                  [&app](Widget &) { apply_edit_flags(app, app.editor->undo()); });
+        ui.button("redo", "REDO",
+                  rect(toolbar.w - 128.0f, icon_y, 60.0f, icon_size),
+                  [&app](Widget &) { apply_edit_flags(app, app.editor->redo()); });
+        if (Widget *widget = ui.find("undo")) widget->enabled = editor.can_undo();
+        if (Widget *widget = ui.find("redo")) widget->enabled = editor.can_redo();
+    }
+
+    ui.icon_button("app.menu", IconId::Menu,
+                   rect(toolbar.w - 38.0f, icon_y, icon_size, icon_size),
+                   [&app](Widget &) {
+                       app.ui.open_popup(
+                           "app.menu",
+                           rect(static_cast<float>(app.fb_width) - 190.0f,
+                                static_cast<float>(app.layout.toolbar.h),
+                                180.0f, 76.0f),
+                           false);
+                   });
+
+    if (ui.popup_open("app.menu")) {
+        ui.begin_popup("app.menu", rect(toolbar.w - 190.0f, toolbar.h,
+                                        180.0f, 76.0f));
+        ui.button("menu.about", "ABOUT",
+                  rect(toolbar.w - 182.0f, toolbar.h + 8.0f, 164.0f, 24.0f),
+                  [&app](Widget &) {
+                      app.ui.close_popup("app.menu");
+                      app.ui.open_popup(
+                          "about",
+                          rect(static_cast<float>(app.fb_width) * 0.5f - 150.0f,
+                               static_cast<float>(app.fb_height) * 0.5f - 50.0f,
+                               300.0f, 100.0f),
+                          true);
+                  });
+        ui.button("menu.close", "CLOSE MENU",
+                  rect(toolbar.w - 182.0f, toolbar.h + 38.0f, 164.0f, 24.0f),
+                  [&ui](Widget &) { ui.close_popup("app.menu"); });
+        ui.end_popup();
+    }
+
+    if (ui.popup_open("about")) {
+        const Rect about = rect(app.fb_width * 0.5f - 150.0f,
+                                app.fb_height * 0.5f - 50.0f,
+                                300.0f, 100.0f);
+        ui.begin_popup("about", about, true);
+        ui.button("about.title", "NEOWAVE - RETAINED UI PHASE 5",
+                  rect(about.x + 12.0f, about.y + 14.0f,
+                       about.w - 24.0f, 24.0f));
+        if (Widget *widget = ui.find("about.title")) widget->enabled = false;
+        ui.button("about.ok", "OK",
+                  rect(about.x + about.w - 72.0f, about.y + about.h - 32.0f,
+                       60.0f, 24.0f),
+                  [&ui](Widget &) { ui.close_popup("about"); });
+        ui.end_popup();
+    }
+
+    const float master_y = master.y + 14.0f;
+    const float toggle_w = 56.0f;
+    const float toggle_x = master.x + 96.0f;
+    ui.toggle("grid", "GRID", rect(toggle_x, master_y, toggle_w, 24.0f),
+              arr.grid_visible(), [&app](Widget &widget) {
                   app.arrangement.set_grid_visible(widget.value_bool);
                   app.static_dirty = true;
               });
-    y += h + gap;
-
-    ui.toggle("snap", "SNAP", rect(x, y, w, h), editor.snap().enabled,
-              [&app](Widget &widget) {
+    ui.toggle("snap", "SNAP",
+              rect(toggle_x + toggle_w + 6.0f, master_y, toggle_w, 24.0f),
+              editor.snap().enabled, [&app](Widget &widget) {
                   app.editor->snap().enabled = widget.value_bool;
               });
-    y += h + gap;
 
-    ui.slider("zoom", "ZOOM", rect(x, y, w, 44.0f),
-              10.0f, 90.0f, arr.pixels_per_beat(),
-              [&app](Widget &widget) {
-                  app.arrangement.set_pixels_per_beat(widget.value);
-                  app.static_dirty = true;
-              });
-    y += 44.0f + gap;
-
-    const char *modes[] = {"WAVE", "BLOCK", "NOTES"};
-    const float spacing = w / 3.0f;
-    ui.radio_group("view", rect(x, y, w, h), modes, 3, spacing,
-                   [&app](Widget &) {
-                       app.arrangement.set_view_mode(app.ui.radio_selected("view"));
-                       app.static_dirty = true;
-                   });
-    y += h + gap;
-
-    ui.button("undo", "UNDO", rect(x, y, w / 2.0f - 3.0f, h),
-              [&app](Widget &) { apply_edit_flags(app, app.editor->undo()); });
-    ui.button("redo", "REDO", rect(x + w / 2.0f + 3.0f, y, w / 2.0f - 3.0f, h),
-              [&app](Widget &) { apply_edit_flags(app, app.editor->redo()); });
-    y += h + gap;
-
-    ui.button("duplicate", "DUPLICATE", rect(x, y, w, h),
-              [&app](Widget &) {
-                  apply_edit_flags(app, app.editor->duplicate_selected());
-              });
-
-    if (Widget *widget = ui.find("undo")) widget->enabled = editor.can_undo();
-    if (Widget *widget = ui.find("redo")) widget->enabled = editor.can_redo();
+    const float zoom_x = toggle_x + 2.0f * (toggle_w + 6.0f) + 6.0f;
+    const float zoom_w = master.x + master.w - zoom_x - 220.0f;
+    if (zoom_w > 60.0f) {
+        ui.slider("zoom", "ZOOM",
+                  rect(zoom_x, master.y + 10.0f, zoom_w, master.h - 20.0f),
+                  20.0f, 320.0f, arr.pixels_per_beat(),
+                  [&app](Widget &widget) {
+                      app.arrangement.set_pixels_per_beat(widget.value);
+                      app.static_dirty = true;
+                  });
+    }
 }
 
 void rebuild_static_layer(App &app) {
@@ -519,7 +889,7 @@ int main(int argc, char **argv) {
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
     GLFWwindow *window = glfwCreateWindow(1680, 940,
-                                          "Neowave PoC - Retained UI",
+                                          "Neowave - Retained UI",
                                           nullptr, nullptr);
     if (!window) {
         std::fprintf(stderr, "Failed to create GLFW window\n");
@@ -557,12 +927,23 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "Could not publish audio snapshot: %s\n",
                      publish_error.c_str());
     }
+    bind_ui_shortcuts(app);
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
     glfwSetWindowSizeLimits(window, 640, 360, GLFW_DONT_CARE, GLFW_DONT_CARE);
     glfwSetWindowUserPointer(window, &app);
     glfwSetKeyCallback(window, key_callback);
+    glfwSetCharCallback(window, char_callback);
+
+    std::string asset_error;
+    if (!app.renderer.init_fonts(&asset_error)) {
+        std::fprintf(stderr,
+                     "Theme fonts unavailable (%s); using bitmap fallback\n",
+                     asset_error.c_str());
+    } else if (!asset_error.empty()) {
+        std::fprintf(stderr, "Theme asset warning: %s\n", asset_error.c_str());
+    }
 
     glfwGetFramebufferSize(window, &app.fb_width, &app.fb_height);
     if (app.fb_width <= 0) app.fb_width = 1680;
@@ -628,13 +1009,16 @@ int main(int argc, char **argv) {
         declare_ui(app);
         app.ui.end();
 
-        handle_arrange_gestures(app, window, frame_x, frame_y,
-                                mouse_down, clicked, released);
+        if (!app.ui.any_popup_open()) {
+            handle_arrange_gestures(app, window, frame_x, frame_y,
+                                    mouse_down, clicked, released);
+        }
 
         if (app.static_dirty) rebuild_static_layer(app);
 
         setup_projection(app.fb_width, app.fb_height);
-        glClearColor(0.055f, 0.063f, 0.086f, 1.0f);
+        glClearColor(kThemeBgWindow.r, kThemeBgWindow.g,
+                     kThemeBgWindow.b, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
         if (app.fbo.ok()) {
@@ -669,6 +1053,7 @@ int main(int argc, char **argv) {
     nw_audio_destroy(app.audio);
     app.bridge.reset();
     app.fbo.destroy();
+    app.renderer.cleanup();
     glfwDestroyWindow(window);
     glfwTerminate();
     return EXIT_SUCCESS;
