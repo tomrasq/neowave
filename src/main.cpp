@@ -3,16 +3,21 @@
 #include <GL/gl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "audio/engine.h"
+#include "audio/fx_runtime.h"
 #include "audio/project_bridge.h"
 #include "editor/editor.h"
 #include "io/project_io.h"
+#include "io/wav.h"
 #include "model/arrangement.h"
 #include "model/project.h"
 #include "render/assets.h"
@@ -26,6 +31,72 @@
 namespace {
 
 using namespace nw;
+
+namespace fs = std::filesystem;
+
+bool has_suffix(const std::string &value, const std::string &suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+enum class ProjectPopupMode {
+    None,
+    Save,
+    Open,
+    Export,
+};
+
+struct FxControlDesc {
+    std::string symbol;
+    std::string name;
+    float min_value = 0.0f;
+    float max_value = 1.0f;
+    float default_value = 0.0f;
+    bool trigger = false;
+};
+
+struct FxPluginDesc {
+    std::string uri;
+    std::string name;
+    std::string author;
+    bool has_audio_output = false;
+    bool handles_midi = false;
+    bool accepts_path = false;
+    std::vector<FxControlDesc> controls;
+};
+
+struct FileEntry {
+    std::string name;
+    std::string path;
+    bool is_dir = false;
+};
+
+struct FileBrowserState {
+    bool open = false;
+    std::string path;
+    std::string typed_path;
+    std::vector<FileEntry> entries;
+    std::string selected;
+    std::string status;
+    double last_click_time = 0.0;
+    std::string last_click_path;
+    bool focus_path_pending = false;
+    bool chooser = false;
+    bool chooser_master = false;
+    StableId chooser_track = kInvalidStableId;
+    int chooser_fx_index = -1;
+};
+
+struct FxUiState {
+    bool open = false;
+    bool master = false;
+    StableId track = kInvalidStableId;
+    bool path_popup = false;
+    StableId path_track = kInvalidStableId;
+    bool path_master = false;
+    int path_index = -1;
+    std::string path_buffer;
+};
 
 struct App {
     GLFWwindow *window = nullptr;
@@ -59,6 +130,18 @@ struct App {
     int loop_drag_marker = 0;
     LoopRegion loop_drag_original{};
     LoopRegion loop_drag_preview{};
+
+    ProjectPopupMode project_popup = ProjectPopupMode::None;
+    std::string project_popup_buffer;
+    bool project_popup_focus_pending = false;
+    std::vector<RecentProject> recents;
+    FileBrowserState files;
+    FxUiState fx;
+    std::vector<FxPluginDesc> plugins;
+    bool metronome = false;
+    std::string status;
+    double status_until = 0.0;
+    StableId delete_track_id = kInvalidStableId;
 };
 
 struct ClipHit {
@@ -190,6 +273,447 @@ void publish_project(App &app) {
                      error.c_str());
     }
     app.static_dirty = true;
+}
+
+void publish_fx_edit(App &app) {
+    app.project.has_unsaved_changes = true;
+    publish_project(app);
+}
+
+void set_status(App &app, const std::string &message) {
+    app.status = message;
+    app.status_until = glfwGetTime() + 4.0;
+}
+
+void refresh_recent_projects(App &app) {
+    app.recents = recent_projects(6);
+}
+
+void republish_after_load(App &app) {
+    nw_audio_reset(app.audio);
+    publish_project(app);
+    if (app.bridge) app.bridge->clear_fx_cache();
+    app.ui.close_all_popups();
+    app.overlay.selecting = false;
+    app.overlay.selection_rect = rect(0.0f, 0.0f, 0.0f, 0.0f);
+    app.files.status.clear();
+    app.fx.open = false;
+    app.fx.path_popup = false;
+    refresh_recent_projects(app);
+}
+
+void save_project_now(App &app, const std::string &path) {
+    std::string error;
+    if (!save_project(app.project, path, SaveOptions(), &error)) {
+        set_status(app, "Save failed: " + error);
+        return;
+    }
+    app.project.folder_path = resolve_project_folder(path, true);
+    app.project.name = fs::path(app.project.folder_path).filename().string();
+    if (has_suffix(app.project.name, ".nw")) {
+        app.project.name.resize(app.project.name.size() - 3);
+    }
+    app.project.has_unsaved_changes = false;
+    remember_project(app.project.folder_path);
+    refresh_recent_projects(app);
+    set_status(app, "Project saved: " + app.project.name);
+}
+
+void load_project_now(App &app, const std::string &path) {
+    ProjectModel loaded;
+    std::string error;
+    if (!load_project(path, &loaded, &error)) {
+        set_status(app, "Open failed: " + error);
+        return;
+    }
+    app.project = std::move(loaded);
+    app.editor = std::make_unique<Editor>(&app.project);
+    app.editor->clear_history();
+    republish_after_load(app);
+    remember_project(app.project.folder_path);
+    set_status(app, "Project opened: " + app.project.name);
+}
+
+void export_mixdown_now(App &app, const std::string &path) {
+    std::string error;
+    if (!export_mixdown(app.project, path, &error)) {
+        set_status(app, "Export failed: " + error);
+        return;
+    }
+    set_status(app, "Mixdown exported: " + path);
+}
+
+void open_project_popup(App &app, ProjectPopupMode mode) {
+    app.project_popup = mode;
+    app.project_popup_buffer.clear();
+    app.project_popup_focus_pending = true;
+    app.ui.close_all_popups();
+    if (mode == ProjectPopupMode::Open) refresh_recent_projects(app);
+}
+
+void submit_project_popup(App &app) {
+    const std::string path = app.project_popup_buffer;
+    const ProjectPopupMode mode = app.project_popup;
+    app.project_popup = ProjectPopupMode::None;
+    app.ui.close_popup("project.popup");
+    if (path.empty()) return;
+
+    switch (mode) {
+    case ProjectPopupMode::Save:
+        save_project_now(app, path);
+        break;
+    case ProjectPopupMode::Open:
+        load_project_now(app, path);
+        break;
+    case ProjectPopupMode::Export:
+        export_mixdown_now(app, path);
+        break;
+    default:
+        break;
+    }
+}
+
+void save_current_project(App &app) {
+    if (!app.project.folder_path.empty()) {
+        save_project_now(app, app.project.folder_path);
+    } else {
+        open_project_popup(app, ProjectPopupMode::Save);
+    }
+}
+
+void add_track_now(App &app) {
+    if (app.project.tracks.size() >= static_cast<std::size_t>(MAX_TRACKS)) {
+        set_status(app, "Maximum track count reached");
+        return;
+    }
+    TrackModel track;
+    track.id = app.project.allocate_id();
+    track.idx = static_cast<int>(app.project.tracks.size());
+    track.name = "TRACK " + std::to_string(app.project.tracks.size() + 1);
+    apply_edit_flags(app, app.editor->add_track(track));
+    set_status(app, "Added " + track.name);
+}
+
+void delete_track_now(App &app, StableId track_id) {
+    TrackModel *track = find_track_model(app, track_id);
+    const std::string name = track ? track->name : "track";
+    std::string error;
+    apply_edit_flags(app, app.editor->remove_track(track_id, &error));
+    app.ui.close_popup("delete.track");
+    if (!error.empty()) set_status(app, "Delete failed: " + error);
+    else set_status(app, "Deleted " + name);
+}
+
+void refresh_file_entries(App &app) {
+    FileBrowserState &fb = app.files;
+    fb.entries.clear();
+    fb.status.clear();
+    std::error_code ec;
+    for (const auto &entry : fs::directory_iterator(fb.path, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.empty() || name[0] == '.') continue;
+        const bool is_dir = entry.is_directory(ec);
+        if (!is_dir && !entry.is_regular_file(ec)) continue;
+        fb.entries.push_back({name, entry.path().string(), is_dir});
+    }
+    std::sort(fb.entries.begin(), fb.entries.end(),
+              [](const FileEntry &a, const FileEntry &b) {
+                  if (a.is_dir != b.is_dir) return a.is_dir;
+                  std::string la(a.name);
+                  std::string lb(b.name);
+                  std::transform(la.begin(), la.end(), la.begin(), ::tolower);
+                  std::transform(lb.begin(), lb.end(), lb.begin(), ::tolower);
+                  return la < lb;
+              });
+    if (ec) fb.status = "Cannot open folder";
+    fb.typed_path = fb.path;
+}
+
+void toggle_file_browser(App &app, bool chooser = false,
+                         bool chooser_master = false,
+                         StableId chooser_track = kInvalidStableId,
+                         int chooser_fx_index = -1) {
+    FileBrowserState &fb = app.files;
+    fb.open = !fb.open || (chooser != fb.chooser);
+    fb.chooser = chooser;
+    fb.chooser_master = chooser_master;
+    fb.chooser_track = chooser_track;
+    fb.chooser_fx_index = chooser_fx_index;
+    if (fb.open) {
+        if (fb.path.empty()) {
+            fb.path = fs::current_path().string();
+        }
+        fb.selected.clear();
+        fb.focus_path_pending = true;
+        refresh_file_entries(app);
+    }
+}
+
+void open_file_browser_chooser(App &app, bool master, StableId track_id,
+                               int fx_index) {
+    FileBrowserState &fb = app.files;
+    fb.open = true;
+    fb.chooser = true;
+    fb.chooser_master = master;
+    fb.chooser_track = track_id;
+    fb.chooser_fx_index = fx_index;
+    if (fb.path.empty()) fb.path = fs::current_path().string();
+    fb.selected.clear();
+    fb.focus_path_pending = true;
+    refresh_file_entries(app);
+}
+
+void browse_to(App &app, const std::string &path) {
+    std::error_code ec;
+    fs::path candidate(path);
+    if (!candidate.is_absolute()) candidate = fs::path(app.files.path) / candidate;
+    candidate = fs::weakly_canonical(candidate, ec);
+    if (ec || !fs::is_directory(candidate, ec)) {
+        app.files.status = "Folder not found";
+        return;
+    }
+    app.files.path = candidate.string();
+    refresh_file_entries(app);
+}
+
+bool has_wav_extension(const std::string &name) {
+    if (name.size() < 4) return false;
+    const std::string suffix = name.substr(name.size() - 4);
+    return suffix == ".wav" || suffix == ".WAV";
+}
+
+void set_fx_path_value(App &app, StableId track_id, bool master, int index,
+                       const std::string &path) {
+    std::vector<FxEntry> *chain =
+        master ? &app.project.master.fx_chain : nullptr;
+    if (!master) {
+        TrackModel *track = find_track_model(app, track_id);
+        if (track) chain = &track->fx_chain;
+    }
+    if (!chain || index < 0 || index >= static_cast<int>(chain->size())) return;
+    (*chain)[static_cast<std::size_t>(index)].atom_path = path;
+    publish_fx_edit(app);
+}
+
+void activate_file_entry(App &app, const FileEntry &entry) {
+    FileBrowserState &fb = app.files;
+    if (entry.is_dir) {
+        browse_to(app, entry.path);
+        return;
+    }
+
+    if (fb.chooser) {
+        set_fx_path_value(app, fb.chooser_track, fb.chooser_master,
+                          fb.chooser_fx_index, entry.path);
+        fb.status = "Selected " + entry.name;
+        fb.open = false;
+        fb.chooser = false;
+        set_status(app, "File path selected: " + entry.name);
+        return;
+    }
+
+    if (!has_wav_extension(entry.name)) {
+        fb.status = "Only .wav files can be inserted";
+        return;
+    }
+    if (app.project.tracks.empty()) {
+        fb.status = "Add a track first";
+        return;
+    }
+    const EditorSelection &selection = app.editor->selection();
+    StableId track_id = selection.primary_track_id;
+    TrackModel *track = find_track_model(app, track_id);
+    if (!track) {
+        track = &app.project.tracks.front();
+        track_id = track->id;
+    }
+
+    WavBuffer wav;
+    std::string error;
+    if (!read_wav_file(entry.path, &wav, &error)) {
+        fb.status = "Could not load " + entry.name;
+        return;
+    }
+    ClipModel clip;
+    if (!build_wav_import_clip(wav, static_cast<int>(nw_audio_sample_rate(app.audio)),
+                               nw_audio_time(app.audio), entry.name,
+                               &app.project, &clip, &error)) {
+        fb.status = error.empty() ? "Could not import WAV" : error;
+        return;
+    }
+    apply_edit_flags(app, app.editor->add_clip(track_id, clip, &error));
+    if (!error.empty()) {
+        fb.status = error;
+        return;
+    }
+    fb.status = "Inserted " + entry.name;
+    set_status(app, fb.status);
+}
+
+void load_fx_plugins(App &app) {
+    NwFxPluginInfo *infos = nullptr;
+    char error[256] = {};
+    const uint32_t count = nw_fx_enumerate_plugins(&infos, error, sizeof(error));
+    app.plugins.clear();
+    app.plugins.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        FxPluginDesc desc;
+        desc.uri = infos[i].uri;
+        desc.name = infos[i].name[0] ? infos[i].name : desc.uri;
+        desc.author = infos[i].author;
+        desc.has_audio_output = infos[i].has_audio_output;
+        desc.handles_midi = infos[i].handles_midi;
+        desc.accepts_path = infos[i].accepts_path;
+        desc.controls.reserve(infos[i].control_count);
+        for (uint32_t c = 0; c < infos[i].control_count; ++c) {
+            const NwFxControlInfo &info = infos[i].controls[c];
+            desc.controls.push_back({info.symbol, info.name[0] ? info.name : info.symbol,
+                                     info.min_value, info.max_value,
+                                     info.default_value, info.is_trigger});
+        }
+        app.plugins.push_back(std::move(desc));
+    }
+    nw_fx_plugin_info_clear(infos, count);
+    if (error[0]) std::fprintf(stderr, "LV2 scan: %s\n", error);
+}
+
+const FxPluginDesc *fx_plugin_for(const App &app, const std::string &uri) {
+    for (const FxPluginDesc &plugin : app.plugins) {
+        if (plugin.uri == uri) return &plugin;
+    }
+    return nullptr;
+}
+
+std::string fx_plugin_name(const App &app, const FxEntry &fx) {
+    const FxPluginDesc *plugin = fx_plugin_for(app, fx.plugin_uri);
+    if (plugin && !plugin->name.empty()) return plugin->name;
+    return fx.plugin_uri.empty() ? "<Unnamed plugin>" : fx.plugin_uri;
+}
+
+std::vector<FxEntry> *fx_chain_for(App &app, bool master, StableId track_id) {
+    if (master) return &app.project.master.fx_chain;
+    TrackModel *track = find_track_model(app, track_id);
+    return track ? &track->fx_chain : nullptr;
+}
+
+std::vector<FxEntry> *fx_chain_for(App &app) {
+    return fx_chain_for(app, app.fx.master, app.fx.track);
+}
+
+void add_fx(App &app, const std::string &uri) {
+    std::vector<FxEntry> *chain = fx_chain_for(app);
+    if (!chain || uri.empty()) return;
+    if (chain->size() >= static_cast<std::size_t>(MAX_TRACK_FX)) {
+        set_status(app, "FX chain is full");
+        return;
+    }
+    FxEntry fx;
+    fx.id = app.project.allocate_id();
+    fx.plugin_uri = uri;
+    fx.enabled = false;
+    const FxPluginDesc *desc = fx_plugin_for(app, uri);
+    if (desc) {
+        for (const FxControlDesc &control : desc->controls) {
+            fx.ports.push_back({control.symbol, control.default_value});
+        }
+    }
+    chain->push_back(std::move(fx));
+    if (app.fx.master) {
+        app.project.master.selected_fx_index = static_cast<int>(chain->size()) - 1;
+    } else {
+        TrackModel *track = find_track_model(app, app.fx.track);
+        if (track) track->selected_fx_index = static_cast<int>(chain->size()) - 1;
+    }
+    publish_fx_edit(app);
+    set_status(app, "Added " + fx_plugin_name(app, chain->back()));
+}
+
+void remove_fx(App &app, int index) {
+    std::vector<FxEntry> *chain = fx_chain_for(app);
+    if (!chain || index < 0 || index >= static_cast<int>(chain->size())) return;
+    chain->erase(chain->begin() + index);
+    if (app.fx.master) {
+        app.project.master.selected_fx_index =
+            std::min(app.project.master.selected_fx_index,
+                     static_cast<int>(chain->size()) - 1);
+    } else {
+        TrackModel *track = find_track_model(app, app.fx.track);
+        if (track) {
+            track->selected_fx_index =
+                std::min(track->selected_fx_index,
+                         static_cast<int>(chain->size()) - 1);
+        }
+    }
+    publish_fx_edit(app);
+}
+
+void move_fx_up(App &app, int index) {
+    std::vector<FxEntry> *chain = fx_chain_for(app);
+    if (!chain || index <= 0 || index >= static_cast<int>(chain->size())) return;
+    std::swap((*chain)[static_cast<std::size_t>(index) - 1],
+              (*chain)[static_cast<std::size_t>(index)]);
+    if (app.fx.master) {
+        int &selected = app.project.master.selected_fx_index;
+        if (selected == index) selected = index - 1;
+        else if (selected == index - 1) selected = index;
+    } else {
+        TrackModel *track = find_track_model(app, app.fx.track);
+        if (track && track->selected_fx_index == index) {
+            track->selected_fx_index = index - 1;
+        } else if (track && track->selected_fx_index == index - 1) {
+            track->selected_fx_index = index;
+        }
+    }
+    publish_fx_edit(app);
+}
+
+FxEntry *selected_fx(App &app) {
+    std::vector<FxEntry> *chain = fx_chain_for(app);
+    if (!chain || chain->empty()) return nullptr;
+    int index = app.fx.master ? app.project.master.selected_fx_index
+                              : -1;
+    if (!app.fx.master) {
+        TrackModel *track = find_track_model(app, app.fx.track);
+        if (track) index = track->selected_fx_index;
+    }
+    if (index < 0 || index >= static_cast<int>(chain->size())) return nullptr;
+    return &(*chain)[static_cast<std::size_t>(index)];
+}
+
+void open_fx_path_popup(App &app, bool master, StableId track_id, int index) {
+    std::vector<FxEntry> *chain = fx_chain_for(app, master, track_id);
+    if (!chain || index < 0 || index >= static_cast<int>(chain->size())) return;
+    app.fx.path_popup = true;
+    app.fx.path_master = master;
+    app.fx.path_track = track_id;
+    app.fx.path_index = index;
+    app.fx.path_buffer = (*chain)[static_cast<std::size_t>(index)].atom_path;
+    app.ui.open_popup(
+        "fx.path.popup",
+        rect(static_cast<float>(app.fb_width) * 0.5f - 220.0f,
+             static_cast<float>(app.fb_height) * 0.5f - 70.0f, 440.0f, 140.0f),
+        true);
+}
+
+void apply_fx_path_popup(App &app) {
+    set_fx_path_value(app, app.fx.path_track, app.fx.path_master,
+                      app.fx.path_index, app.fx.path_buffer);
+    app.fx.path_popup = false;
+    app.ui.close_popup("fx.path.popup");
+}
+
+void set_fx_port(App &app, FxEntry *fx, const FxControlDesc &control,
+                 float value) {
+    if (!fx) return;
+    for (FxPort &port : fx->ports) {
+        if (port.symbol == control.symbol) {
+            port.value = value;
+            publish_fx_edit(app);
+            return;
+        }
+    }
+    fx->ports.push_back({control.symbol, value});
+    publish_fx_edit(app);
 }
 
 void set_track_mix(App &app, StableId track_id, const TrackMix &mix) {
@@ -412,7 +936,6 @@ int ui_mods_from_glfw(int mods) {
 
 void bind_ui_shortcuts(App &app) {
     UI &ui = app.ui;
-    Editor &editor = *app.editor;
     const int ctrl = kUiModCtrl;
     const int ctrl_shift = kUiModCtrl | kUiModShift;
 
@@ -424,54 +947,59 @@ void bind_ui_shortcuts(App &app) {
                      [&app]() { nw_audio_reset(app.audio); });
     ui.bind_shortcut("ui.close_popup", UiKey::Escape, 0,
                      [&app]() { app.ui.close_top_popup(); });
-    ui.bind_shortcut("edit.undo", UiKey::Z, ctrl, [&app, &editor]() {
+    ui.bind_shortcut("project.save", UiKey::S, ctrl,
+                     [&app]() { save_current_project(app); });
+    ui.bind_shortcut("project.open", UiKey::O, ctrl,
+                     [&app]() { open_project_popup(app, ProjectPopupMode::Open); });
+    ui.bind_shortcut("edit.undo", UiKey::Z, ctrl, [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.undo());
+        apply_edit_flags(app, app.editor->undo());
     });
-    ui.bind_shortcut("edit.redo", UiKey::Z, ctrl_shift, [&app, &editor]() {
+    ui.bind_shortcut("edit.redo", UiKey::Z, ctrl_shift, [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.redo());
+        apply_edit_flags(app, app.editor->redo());
     });
-    ui.bind_shortcut("edit.redo.y", UiKey::Y, ctrl, [&app, &editor]() {
+    ui.bind_shortcut("edit.redo.y", UiKey::Y, ctrl, [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.redo());
+        apply_edit_flags(app, app.editor->redo());
     });
-    ui.bind_shortcut("edit.select_all", UiKey::A, ctrl, [&app, &editor]() {
+    ui.bind_shortcut("edit.select_all", UiKey::A, ctrl, [&app]() {
         cancel_active_gestures(app);
-        editor.select_all();
+        app.editor->select_all();
         app.static_dirty = true;
     });
     ui.bind_shortcut("edit.copy", UiKey::C, ctrl,
-                     [&editor]() { editor.copy_selected(); });
-    ui.bind_shortcut("edit.cut", UiKey::X, ctrl, [&app, &editor]() {
+                     [&app]() { app.editor->copy_selected(); });
+    ui.bind_shortcut("edit.cut", UiKey::X, ctrl, [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.cut_selected());
+        apply_edit_flags(app, app.editor->cut_selected());
     });
-    ui.bind_shortcut("edit.paste", UiKey::V, ctrl, [&app, &editor]() {
+    ui.bind_shortcut("edit.paste", UiKey::V, ctrl, [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.paste(nw_audio_time(app.audio)));
+        apply_edit_flags(app, app.editor->paste(nw_audio_time(app.audio)));
     });
-    ui.bind_shortcut("edit.duplicate", UiKey::D, ctrl, [&app, &editor]() {
+    ui.bind_shortcut("edit.duplicate", UiKey::D, ctrl, [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.duplicate_selected());
+        apply_edit_flags(app, app.editor->duplicate_selected());
     });
-    auto delete_selected = [&app, &editor]() {
+    auto delete_selected = [&app]() {
         cancel_active_gestures(app);
-        apply_edit_flags(app, editor.delete_selected());
+        apply_edit_flags(app, app.editor->delete_selected());
     };
     ui.bind_shortcut("edit.delete", UiKey::Delete, 0, delete_selected);
     ui.bind_shortcut("edit.backspace", UiKey::Backspace, 0, delete_selected);
-    ui.bind_shortcut("edit.split", UiKey::S, 0, [&app, &editor]() {
+    ui.bind_shortcut("edit.split", UiKey::S, 0, [&app]() {
         cancel_active_gestures(app);
         apply_edit_flags(app,
-                         editor.split_selected_at(nw_audio_time(app.audio)));
+                         app.editor->split_selected_at(nw_audio_time(app.audio)));
     });
-    ui.bind_shortcut("edit.snap", UiKey::G, 0,
-                     [&editor]() { editor.snap().enabled = !editor.snap().enabled; });
-    ui.bind_shortcut("edit.bounce", UiKey::B, 0, [&app, &editor]() {
+    ui.bind_shortcut("edit.snap", UiKey::G, 0, [&app]() {
+        app.editor->snap().enabled = !app.editor->snap().enabled;
+    });
+    ui.bind_shortcut("edit.bounce", UiKey::B, 0, [&app]() {
         cancel_active_gestures(app);
         std::string error;
-        const EditFlags flags = editor.bounce_selected_midi_clip(
+        const EditFlags flags = app.editor->bounce_selected_midi_clip(
             nw_audio_sample_rate(app.audio), &error);
         if (!error.empty()) {
             std::fprintf(stderr, "Bounce failed: %s\n", error.c_str());
@@ -487,7 +1015,6 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
 
     App *app = app_from_window(window);
     if (!app || !app->audio || !app->editor) return;
-    Editor &editor = *app->editor;
     const bool alt = (mods & GLFW_MOD_ALT) != 0;
 
     if (key == GLFW_KEY_ESCAPE) {
@@ -511,9 +1038,10 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
         const float direction = key == GLFW_KEY_LEFT ? -1.0f : 1.0f;
         if (alt) {
             cancel_active_gestures(*app);
-            const double step = ticks_to_seconds(editor.snap().division_ticks,
-                                                 editor.project().tempo);
-            apply_edit_flags(*app, editor.nudge_selected(direction * step));
+            const double step = ticks_to_seconds(
+                app->editor->snap().division_ticks,
+                app->editor->project().tempo);
+            apply_edit_flags(*app, app->editor->nudge_selected(direction * step));
         } else {
             app->arrangement.set_scroll_beats(
                 app->arrangement.scroll_beats() + direction);
@@ -544,6 +1072,28 @@ void setup_projection(int width, int height) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
+Rect project_popup_rect(const App &app) {
+    const std::size_t recent_rows =
+        app.project_popup == ProjectPopupMode::Open
+            ? std::min<std::size_t>(6, std::max<std::size_t>(1, app.recents.size()))
+            : 0;
+    const float height =
+        recent_rows > 0
+            ? 76.0f + static_cast<float>(recent_rows) * 26.0f + 8.0f + 26.0f + 12.0f
+            : 130.0f;
+    return rect(static_cast<float>(app.fb_width) * 0.5f - 210.0f,
+                static_cast<float>(app.fb_height) * 0.5f - height * 0.5f,
+                420.0f, height);
+}
+
+Rect fx_rack_rect(const App &app) {
+    const float width = static_cast<float>(app.fb_width) * 0.64f;
+    const float height = width * 0.70f;
+    return rect((static_cast<float>(app.fb_width) - width) * 0.5f,
+                (static_cast<float>(app.fb_height) - height) * 0.5f,
+                width, height);
+}
+
 void declare_ui(App &app) {
     UI &ui = app.ui;
     Arrangement &arr = app.arrangement;
@@ -562,20 +1112,6 @@ void declare_ui(App &app) {
         "<Select Input>", "Input 1", "Input 2", "Input 3", "Bus 1",
     };
 
-    auto fx_item_labels = [](const std::vector<FxEntry> &chain) {
-        std::vector<std::string> items;
-        if (chain.empty()) {
-            items.push_back("No FX inserted");
-            return items;
-        }
-        for (const FxEntry &fx : chain) {
-            items.push_back(fx.plugin_uri.empty() ? "<Unnamed plugin>"
-                                                  : fx.plugin_uri);
-        }
-        items.push_back("<Add FX...>");
-        return items;
-    };
-
     ui.begin_layer(UiLayer::Sidebar);
     for (int i = 0; i < arr.track_count(); ++i) {
         const StableId track_id = arr.track_id(i);
@@ -590,8 +1126,8 @@ void declare_ui(App &app) {
         if (!track) continue;
 
         const std::string key = std::to_string(track_id);
-        const std::string fx_id = "track.fx." + key;
-        const std::string fx_popup = "track.fx.popup." + key;
+        const std::string fx_id = "track.fx.open." + key;
+        const std::string delete_id = "track.delete." + key;
         const std::string solo_id = "track.solo." + key;
         const std::string mute_id = "track.mute." + key;
         const std::string arm_id = "track.arm." + key;
@@ -601,16 +1137,22 @@ void declare_ui(App &app) {
         const std::string pan_id = "track.pan." + key;
         const std::string vol_id = "track.vol." + key;
 
-        const float button_size = 24.0f;
-        const float button_gap = 6.0f;
-        const float button_w = button_size * 4.0f + button_gap * 3.0f;
+        const float button_size = 22.0f;
+        const float button_gap = 5.0f;
+        const float button_w = button_size * 5.0f + button_gap * 4.0f;
         const float button_x = headers.x + sidebar_w - 12.0f - button_w;
         const float button_y = row_y + 8.0f;
 
         if (sidebar_w >= 150.0f) {
-            ui.menu(fx_id.c_str(), "FX",
-                    rect(button_x, button_y, button_size, button_size),
-                    fx_popup.c_str());
+            ui.button(fx_id.c_str(), "FX",
+                      rect(button_x, button_y, button_size, button_size),
+                      [&app, track_id](Widget &) {
+                          app.fx.open = true;
+                          app.fx.master = false;
+                          app.fx.track = track_id;
+                          app.ui.close_all_popups();
+                          app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
+                      });
             ui.toggle(solo_id.c_str(), "S",
                       rect(button_x + button_size + button_gap, button_y,
                            button_size, button_size),
@@ -647,21 +1189,20 @@ void declare_ui(App &app) {
                 widget->active_color = kThemeAccentRed;
                 widget->icon_size = 12;
             }
-
-            if (ui.popup_open(fx_popup.c_str())) {
-                const Rect popup = rect(button_x - 24.0f, button_y + button_size + 4.0f,
-                                        std::max(160.0f, sidebar_w - 24.0f), 120.0f);
-                ui.begin_popup(fx_popup.c_str(), popup);
-                const std::vector<std::string> items = fx_item_labels(track->fx_chain);
-                const std::string list_id = fx_id + ".list";
-                ui.list(list_id.c_str(), items, 0,
-                        rect(popup.x + 4.0f, popup.y + 4.0f,
-                             popup.w - 8.0f, popup.h - 8.0f),
-                        [&app, fx_popup](Widget &) {
-                            app.ui.close_popup(fx_popup.c_str());
-                        });
-                ui.end_popup();
-            }
+            ui.icon_button(
+                delete_id.c_str(), IconId::Close,
+                rect(button_x + (button_size + button_gap) * 4.0f, button_y,
+                     button_size, button_size),
+                [&app, track_id](Widget &) {
+                    app.delete_track_id = track_id;
+                    app.ui.close_all_popups();
+                    app.ui.open_popup(
+                        "delete.track",
+                        rect(static_cast<float>(app.fb_width) * 0.5f - 180.0f,
+                             static_cast<float>(app.fb_height) * 0.5f - 60.0f,
+                             360.0f, 120.0f),
+                        true);
+                });
         }
 
         if (row_h >= 80.0f && sidebar_w >= 150.0f) {
@@ -731,27 +1272,19 @@ void declare_ui(App &app) {
         }
     }
 
-    const std::string master_fx_id = "master.fx";
-    const std::string master_fx_popup = "master.fx.popup";
+    const std::string master_fx_id = "master.fx.open";
     const std::string master_vol_id = "master.volume";
     if (sidebar_w >= 150.0f) {
-        ui.menu(master_fx_id.c_str(), "FX",
-                rect(headers.x + sidebar_w - 36.0f, master.y + 8.0f,
-                     24.0f, 24.0f),
-                master_fx_popup.c_str());
-        if (ui.popup_open(master_fx_popup.c_str())) {
-            const Rect popup = rect(headers.x + sidebar_w - 196.0f,
-                                    master.y + 36.0f, 184.0f, 120.0f);
-            ui.begin_popup(master_fx_popup.c_str(), popup);
-            const std::vector<std::string> items = fx_item_labels(app.project.master.fx_chain);
-            ui.list("master.fx.list", items, 0,
-                    rect(popup.x + 4.0f, popup.y + 4.0f,
-                         popup.w - 8.0f, popup.h - 8.0f),
-                    [&app, master_fx_popup](Widget &) {
-                        app.ui.close_popup(master_fx_popup.c_str());
-                    });
-            ui.end_popup();
-        }
+        ui.button(master_fx_id.c_str(), "FX",
+                  rect(headers.x + sidebar_w - 36.0f, master.y + 8.0f,
+                       24.0f, 24.0f),
+                  [&app](Widget &) {
+                      app.fx.open = true;
+                      app.fx.master = true;
+                      app.fx.track = kInvalidStableId;
+                      app.ui.close_all_popups();
+                      app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
+                  });
         ui.slider(master_vol_id.c_str(), "Vol",
                   rect(headers.x + 12.0f, master.y + 42.0f,
                        sidebar_w - 24.0f, 20.0f),
@@ -776,10 +1309,10 @@ void declare_ui(App &app) {
     ui.end_layer();
 
     const bool playing = nw_audio_playing(app.audio) != 0;
-    const float icon_size = 28.0f;
+    const float icon_size = 30.0f;
     const float icon_y = toolbar.y + (toolbar.h - icon_size) * 0.5f;
-    const Rect clock = transport_clock_rect(app.renderer, app.layout);
-    float x = std::max(14.0f, clock.x - 4.0f * (icon_size + 4.0f) - 10.0f);
+    const float icon_gap = 4.0f;
+    float x = 10.0f;
 
     auto add_transport_icon = [&](const char *id, IconId icon, bool active,
                                   Color active_color,
@@ -789,14 +1322,34 @@ void declare_ui(App &app) {
         if (Widget *widget = ui.find(id)) {
             widget->value_bool = active;
             widget->active_color = active_color;
+            widget->icon_size = 16;
         }
-        x += icon_size + 4.0f;
+        x += icon_size + icon_gap;
     };
 
+    add_transport_icon("app.menu", IconId::Menu, ui.popup_open("app.menu"),
+                       kThemeAccentBlue, [&app](Widget &) {
+                           const bool was_open = app.ui.popup_open("app.menu");
+                           app.ui.close_all_popups();
+                           if (!was_open) {
+                               app.ui.open_popup(
+                                   "app.menu",
+                                   rect(10.0f, app.layout.toolbar.h,
+                                        190.0f, 148.0f),
+                                   false);
+                           }
+                       });
     add_transport_icon("transport.play", IconId::Play, playing,
                        kThemeAccentGreen, [&app](Widget &) {
                            const bool next = nw_audio_playing(app.audio) == 0;
                            nw_audio_set_playing(app.audio, next ? 1 : 0);
+                       });
+    add_transport_icon("transport.loop", IconId::Loop,
+                       app.project.loop.enabled, kThemeAccentBlue,
+                       [&app](Widget &widget) {
+                           LoopRegion next = app.project.loop;
+                           next.enabled = widget.value_bool;
+                           apply_edit_flags(app, app.editor->set_loop(next));
                        });
     add_transport_icon("transport.stop", IconId::Stop, false, kThemeAccent,
                        [&app](Widget &) {
@@ -807,70 +1360,499 @@ void declare_ui(App &app) {
                        kThemeAccentRed, [&app](Widget &) {
                            app.recording = !app.recording;
                        });
-    add_transport_icon("transport.loop", IconId::Loop,
-                       app.project.loop.enabled, kThemeAccentBlue,
+    add_transport_icon("track.add", IconId::AddTrack, false, kThemeAccentGreen,
+                       [&app](Widget &) { add_track_now(app); });
+    add_transport_icon("transport.metronome", IconId::Metronome,
+                       app.metronome, kThemeAccentBlue,
                        [&app](Widget &widget) {
-                           LoopRegion next = app.project.loop;
-                           next.enabled = widget.value_bool;
-                           apply_edit_flags(app, app.editor->set_loop(next));
+                           app.metronome = widget.value_bool;
+                       });
+
+    char tempo_buf[32];
+    std::snprintf(tempo_buf, sizeof(tempo_buf), "%.3f", app.project.tempo);
+    ui.text_field("transport.tempo", tempo_buf,
+                  rect(x, icon_y + 3.0f, 64.0f, icon_size - 6.0f),
+                  [&app](Widget &widget) {
+                      if (widget.activation != 1) return;
+                      const double tempo = std::strtod(widget.text.c_str(), nullptr);
+                      if (tempo > 0.0) {
+                          apply_edit_flags(app, app.editor->set_tempo(tempo));
+                      }
+                  });
+    x += 68.0f;
+
+    add_transport_icon("files.toggle", IconId::Files, app.files.open,
+                       kThemeAccentBlue, [&app](Widget &) {
+                           toggle_file_browser(app);
                        });
 
     if (toolbar.w > 900.0f) {
-        ui.button("undo", "UNDO",
-                  rect(toolbar.w - 194.0f, icon_y, 60.0f, icon_size),
+        ui.button("undo", "UNDO", rect(x, icon_y, 58.0f, icon_size),
                   [&app](Widget &) { apply_edit_flags(app, app.editor->undo()); });
-        ui.button("redo", "REDO",
-                  rect(toolbar.w - 128.0f, icon_y, 60.0f, icon_size),
+        x += 62.0f;
+        ui.button("redo", "REDO", rect(x, icon_y, 58.0f, icon_size),
                   [&app](Widget &) { apply_edit_flags(app, app.editor->redo()); });
         if (Widget *widget = ui.find("undo")) widget->enabled = editor.can_undo();
         if (Widget *widget = ui.find("redo")) widget->enabled = editor.can_redo();
     }
 
-    ui.icon_button("app.menu", IconId::Menu,
-                   rect(toolbar.w - 38.0f, icon_y, icon_size, icon_size),
-                   [&app](Widget &) {
-                       app.ui.open_popup(
-                           "app.menu",
-                           rect(static_cast<float>(app.fb_width) - 190.0f,
-                                static_cast<float>(app.layout.toolbar.h),
-                                180.0f, 76.0f),
-                           false);
-                   });
-
     if (ui.popup_open("app.menu")) {
-        ui.begin_popup("app.menu", rect(toolbar.w - 190.0f, toolbar.h,
-                                        180.0f, 76.0f));
-        ui.button("menu.about", "ABOUT",
-                  rect(toolbar.w - 182.0f, toolbar.h + 8.0f, 164.0f, 24.0f),
-                  [&app](Widget &) {
-                      app.ui.close_popup("app.menu");
-                      app.ui.open_popup(
-                          "about",
-                          rect(static_cast<float>(app.fb_width) * 0.5f - 150.0f,
-                               static_cast<float>(app.fb_height) * 0.5f - 50.0f,
-                               300.0f, 100.0f),
-                          true);
-                  });
-        ui.button("menu.close", "CLOSE MENU",
-                  rect(toolbar.w - 182.0f, toolbar.h + 38.0f, 164.0f, 24.0f),
-                  [&ui](Widget &) { ui.close_popup("app.menu"); });
+        const Rect menu = rect(10.0f, toolbar.h, 190.0f, 148.0f);
+        ui.begin_popup("app.menu", menu);
+        const char *labels[] = {"Save Project", "Save Project As...",
+                                "Open Project", "Export Mixdown", "Exit"};
+        for (int i = 0; i < 5; ++i) {
+            ui.button(("menu.item." + std::to_string(i)).c_str(), labels[i],
+                      rect(menu.x + 4.0f, menu.y + 4.0f + 28.0f * i,
+                           menu.w - 8.0f, 24.0f),
+                      [&app, i](Widget &) {
+                          app.ui.close_popup("app.menu");
+                          switch (i) {
+                          case 0: save_current_project(app); break;
+                          case 1:
+                              open_project_popup(app, ProjectPopupMode::Save);
+                              break;
+                          case 2:
+                              open_project_popup(app, ProjectPopupMode::Open);
+                              break;
+                          case 3:
+                              open_project_popup(app, ProjectPopupMode::Export);
+                              break;
+                          case 4:
+                              if (app.window) {
+                                  glfwSetWindowShouldClose(app.window, GLFW_TRUE);
+                              }
+                              break;
+                          default: break;
+                          }
+                      });
+        }
         ui.end_popup();
     }
 
-    if (ui.popup_open("about")) {
-        const Rect about = rect(app.fb_width * 0.5f - 150.0f,
-                                app.fb_height * 0.5f - 50.0f,
-                                300.0f, 100.0f);
-        ui.begin_popup("about", about, true);
-        ui.button("about.title", "NEOWAVE - RETAINED UI PHASE 5",
-                  rect(about.x + 12.0f, about.y + 14.0f,
-                       about.w - 24.0f, 24.0f));
-        if (Widget *widget = ui.find("about.title")) widget->enabled = false;
-        ui.button("about.ok", "OK",
-                  rect(about.x + about.w - 72.0f, about.y + about.h - 32.0f,
-                       60.0f, 24.0f),
-                  [&ui](Widget &) { ui.close_popup("about"); });
+    if (app.project_popup != ProjectPopupMode::None) {
+        const Rect popup = project_popup_rect(app);
+        ui.begin_popup("project.popup", popup, true);
+        const char *title =
+            app.project_popup == ProjectPopupMode::Save ? "Save Project As:"
+            : app.project_popup == ProjectPopupMode::Open ? "Open Project:"
+                                                          : "Export Mixdown To:";
+        ui.button("project.popup.title", title,
+                  rect(popup.x + 6.0f, popup.y + 8.0f,
+                       popup.w - 12.0f, 24.0f));
+        if (Widget *widget = ui.find("project.popup.title")) widget->enabled = false;
+
+        ui.text_field("project.popup.text", app.project_popup_buffer.c_str(),
+                      rect(popup.x + 6.0f, popup.y + 34.0f,
+                           popup.w - 12.0f, 30.0f),
+                      [&app](Widget &widget) {
+                          app.project_popup_buffer = widget.text;
+                          if (widget.activation == 1) submit_project_popup(app);
+                      });
+
+        const float rows = app.project_popup == ProjectPopupMode::Open
+            ? static_cast<float>(std::min<std::size_t>(
+                  6, std::max<std::size_t>(1, app.recents.size())))
+            : 0.0f;
+        if (rows > 0.0f) {
+            std::vector<std::string> labels;
+            labels.reserve(app.recents.size());
+            for (const RecentProject &recent : app.recents) {
+                labels.push_back(recent.label + "  -  " + recent.path);
+            }
+            if (labels.empty()) labels.push_back("No recent projects found.");
+            ui.list("project.popup.recents", labels, -1,
+                    rect(popup.x + 6.0f, popup.y + 76.0f,
+                         popup.w - 12.0f, rows * 26.0f - 4.0f),
+                    [&app](Widget &widget) {
+                        if (widget.selected_item < 0 ||
+                            app.recents.empty()) return;
+                        const std::size_t index =
+                            static_cast<std::size_t>(widget.selected_item);
+                        if (index >= app.recents.size()) return;
+                        app.project_popup_buffer = app.recents[index].path;
+                        submit_project_popup(app);
+                    });
+        }
+
+        const float buttons_y = popup.y + popup.h - 38.0f;
+        ui.button("project.popup.cancel", "CANCEL",
+                  rect(popup.x + popup.w * 0.5f - 94.0f, buttons_y, 90.0f, 26.0f),
+                  [&app](Widget &) {
+                      app.project_popup = ProjectPopupMode::None;
+                      app.ui.close_popup("project.popup");
+                  });
+        ui.button("project.popup.ok", "OK",
+                  rect(popup.x + popup.w * 0.5f + 4.0f, buttons_y, 90.0f, 26.0f),
+                  [&app](Widget &) { submit_project_popup(app); });
         ui.end_popup();
+
+        if (app.project_popup_focus_pending) {
+            ui.focus("project.popup.text");
+            app.project_popup_focus_pending = false;
+        }
+    }
+
+    if (ui.popup_open("delete.track")) {
+        const Rect popup = rect(static_cast<float>(app.fb_width) * 0.5f - 180.0f,
+                                static_cast<float>(app.fb_height) * 0.5f - 60.0f,
+                                360.0f, 120.0f);
+        ui.begin_popup("delete.track", popup, true);
+        TrackModel *track = find_track_model(app, app.delete_track_id);
+        const std::string label = "Delete " +
+            (track ? track->name : std::string("track")) + "?";
+        ui.button("delete.track.label", label.c_str(),
+                  rect(popup.x + 12.0f, popup.y + 14.0f,
+                       popup.w - 24.0f, 26.0f));
+        if (Widget *widget = ui.find("delete.track.label")) widget->enabled = false;
+        ui.button("delete.track.cancel", "CANCEL",
+                  rect(popup.x + 76.0f, popup.y + 74.0f, 90.0f, 26.0f),
+                  [&app](Widget &) { app.ui.close_popup("delete.track"); });
+        ui.button("delete.track.ok", "DELETE",
+                  rect(popup.x + 194.0f, popup.y + 74.0f, 90.0f, 26.0f),
+                  [&app](Widget &) { delete_track_now(app, app.delete_track_id); });
+        ui.end_popup();
+    }
+
+    if (app.files.open) {
+        ui.begin_layer(UiLayer::Sidebar);
+        const Rect panel = app.layout.file_browser;
+        Widget &background = ui.button("file.browser.bg", "", panel);
+        background.enabled = false;
+
+        ui.icon_button("file.browser.up", IconId::ArrowUp,
+                       rect(panel.x + 4.0f, panel.y + 4.0f, 28.0f, 28.0f),
+                       [&app](Widget &) {
+                           fs::path parent = fs::path(app.files.path).parent_path();
+                           if (!parent.empty()) browse_to(app, parent.string());
+                       });
+        ui.text_field("file.browser.path", app.files.typed_path.c_str(),
+                      rect(panel.x + 36.0f, panel.y + 4.0f,
+                           panel.w - 112.0f, 28.0f),
+                      [&app](Widget &widget) {
+                          app.files.typed_path = widget.text;
+                          if (widget.activation == 1) {
+                              browse_to(app, app.files.typed_path);
+                          }
+                      });
+        ui.button("file.browser.go", "GO",
+                  rect(panel.x + panel.w - 72.0f, panel.y + 4.0f,
+                       32.0f, 28.0f),
+                  [&app](Widget &) { browse_to(app, app.files.typed_path); });
+        ui.icon_button("file.browser.close", IconId::Close,
+                       rect(panel.x + panel.w - 36.0f, panel.y + 4.0f,
+                            28.0f, 28.0f),
+                       [&app](Widget &) {
+                           app.files.open = false;
+                           app.files.chooser = false;
+                       });
+
+        std::vector<std::string> names;
+        names.reserve(app.files.entries.size());
+        for (const FileEntry &entry : app.files.entries) {
+            names.push_back(entry.is_dir ? "[DIR] " + entry.name : entry.name);
+        }
+        if (names.empty()) names.push_back("(empty folder)");
+        ui.list("file.browser.list", names, -1,
+                rect(panel.x + 4.0f, panel.y + 36.0f,
+                     panel.w - 8.0f, std::max(40.0f, panel.h - 62.0f)),
+                [&app](Widget &widget) {
+                    if (widget.selected_item < 0 ||
+                        static_cast<std::size_t>(widget.selected_item) >=
+                            app.files.entries.size()) {
+                        return;
+                    }
+                    const FileEntry entry =
+                        app.files.entries[static_cast<std::size_t>(widget.selected_item)];
+                    const double now = glfwGetTime();
+                    if (app.files.last_click_path == entry.path &&
+                        now - app.files.last_click_time <= 0.4) {
+                        app.files.last_click_time = 0.0;
+                        app.files.last_click_path.clear();
+                        activate_file_entry(app, entry);
+                    } else {
+                        app.files.last_click_time = now;
+                        app.files.last_click_path = entry.path;
+                        app.files.selected = entry.path;
+                    }
+                });
+
+        const char *footer = app.files.status.empty()
+            ? (app.files.chooser ? "Double-click a file to select"
+                                 : "Double-click a .wav to insert")
+            : app.files.status.c_str();
+        ui.button("file.browser.status", footer,
+                  rect(panel.x + 4.0f, panel.y + panel.h - 22.0f,
+                       panel.w - 8.0f, 18.0f));
+        if (Widget *widget = ui.find("file.browser.status")) widget->enabled = false;
+        if (app.files.focus_path_pending) {
+            ui.focus("file.browser.path");
+            app.files.focus_path_pending = false;
+        }
+        ui.end_layer();
+    }
+
+    if (ui.popup_open("fx.rack")) {
+        const Rect rack = fx_rack_rect(app);
+        ui.begin_popup("fx.rack", rack, true);
+        std::vector<FxEntry> *chain = fx_chain_for(app);
+        if (!chain) {
+            app.fx.open = false;
+            app.ui.close_popup("fx.rack");
+        } else {
+            const std::string title = app.fx.master
+                ? "FX Rack - Master"
+                : "FX Rack - Track " +
+                      std::to_string([&]() {
+                          for (std::size_t i = 0; i < app.project.tracks.size(); ++i) {
+                              if (app.project.tracks[i].id == app.fx.track) return i + 1;
+                          }
+                          return std::size_t(1);
+                      }());
+            ui.button("fx.rack.title", title.c_str(),
+                      rect(rack.x + 10.0f, rack.y + 6.0f,
+                           rack.w - 96.0f, 26.0f));
+            if (Widget *widget = ui.find("fx.rack.title")) widget->enabled = false;
+            ui.button("fx.rack.close", "Close",
+                      rect(rack.x + rack.w - 82.0f, rack.y + 6.0f, 72.0f, 26.0f),
+                      [&app](Widget &) {
+                          app.fx.open = false;
+                          app.ui.close_popup("fx.rack");
+                      });
+
+            const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
+                                   rack.w - 12.0f, rack.h - 12.0f);
+            const float plugins_h = rack.h * 0.24f;
+            const float plugins_y = body.y + body.h - 4.0f - plugins_h;
+            const float top_y = body.y + 42.0f;
+            const float panel_h = std::max(60.0f, plugins_y - top_y - 10.0f);
+            const float chain_w = 340.0f;
+            const Rect chain_rect = rect(body.x + 4.0f, top_y, chain_w, panel_h);
+            const Rect params_rect = rect(body.x + chain_w + 10.0f, top_y,
+                                          std::max(120.0f, body.w - chain_w - 14.0f),
+                                          panel_h);
+            const Rect plugins_rect = rect(body.x + 4.0f, plugins_y,
+                                           body.w - 8.0f, plugins_h);
+
+            Widget &chain_bg = ui.button("fx.rack.chain.bg", "", chain_rect);
+            chain_bg.enabled = false;
+            Widget &params_bg = ui.button("fx.rack.params.bg", "", params_rect);
+            params_bg.enabled = false;
+            Widget &plugins_bg = ui.button("fx.rack.plugins.bg", "", plugins_rect);
+            plugins_bg.enabled = false;
+
+            char chain_label[64];
+            std::snprintf(chain_label, sizeof(chain_label), "FX CHAIN (%zu/%d)",
+                          chain->size(), MAX_TRACK_FX);
+            ui.button("fx.rack.chain.label", chain_label,
+                      rect(chain_rect.x, body.y + 36.0f,
+                           chain_rect.w, 20.0f));
+            if (Widget *widget = ui.find("fx.rack.chain.label")) widget->enabled = false;
+            ui.button("fx.rack.params.label", "PARAMETERS",
+                      rect(params_rect.x, body.y + 36.0f,
+                           params_rect.w, 20.0f));
+            if (Widget *widget = ui.find("fx.rack.params.label")) widget->enabled = false;
+            ui.button("fx.rack.plugins.label", "AVAILABLE PLUGINS - CLICK TO ADD",
+                      rect(plugins_rect.x, plugins_rect.y - 22.0f,
+                           plugins_rect.w, 20.0f));
+            if (Widget *widget = ui.find("fx.rack.plugins.label")) widget->enabled = false;
+
+            if (chain->empty()) {
+                ui.button("fx.rack.chain.empty", "Chain is empty.",
+                          rect(chain_rect.x + 8.0f, chain_rect.y + 8.0f,
+                               chain_rect.w - 16.0f, 24.0f));
+                if (Widget *widget = ui.find("fx.rack.chain.empty")) widget->enabled = false;
+            }
+            for (std::size_t i = 0; i < chain->size() && i < MAX_TRACK_FX; ++i) {
+                const std::string key = std::to_string(app.fx.master ? 0 : app.fx.track) +
+                                        "." + std::to_string(i);
+                FxEntry &fx = (*chain)[i];
+                const float row_y = chain_rect.y + 4.0f + static_cast<float>(i) * 30.0f;
+                if (row_y + 26.0f > chain_rect.y + chain_rect.h) break;
+
+                ui.toggle(("fx.enable." + key).c_str(), "ON",
+                          rect(chain_rect.x + 4.0f, row_y, 30.0f, 24.0f),
+                          fx.enabled, kThemeAccentGreen,
+                          [&app, &fx](Widget &widget) {
+                              fx.enabled = widget.value_bool;
+                              publish_fx_edit(app);
+                          });
+                const TrackModel *selected_track =
+                    app.fx.master ? nullptr : find_track_model(app, app.fx.track);
+                const int current_index = app.fx.master
+                    ? app.project.master.selected_fx_index
+                    : (selected_track ? selected_track->selected_fx_index : -1);
+                const bool selected = current_index == static_cast<int>(i);
+                const std::string fx_label =
+                    (selected ? std::string("> ") : std::string("  ")) +
+                    fx_plugin_name(app, fx);
+                ui.button(("fx.select." + key).c_str(), fx_label.c_str(),
+                          rect(chain_rect.x + 38.0f, row_y,
+                               chain_rect.w - 112.0f, 24.0f),
+                          [&app, i](Widget &) {
+                              if (!app.fx.master) {
+                                  TrackModel *track = find_track_model(app, app.fx.track);
+                                  if (track) track->selected_fx_index = static_cast<int>(i);
+                              } else {
+                                  app.project.master.selected_fx_index = static_cast<int>(i);
+                              }
+                          });
+                ui.icon_button(("fx.up." + key).c_str(), IconId::ArrowUp,
+                               rect(chain_rect.x + chain_rect.w - 70.0f, row_y,
+                                    26.0f, 24.0f),
+                               [&app, i](Widget &) { move_fx_up(app, static_cast<int>(i)); });
+                ui.icon_button(("fx.remove." + key).c_str(), IconId::Close,
+                               rect(chain_rect.x + chain_rect.w - 38.0f, row_y,
+                                    26.0f, 24.0f),
+                               [&app, i](Widget &) { remove_fx(app, static_cast<int>(i)); });
+            }
+
+            FxEntry *fx = selected_fx(app);
+            if (!fx) {
+                ui.button("fx.params.empty", "No plugin selected yet.",
+                          rect(params_rect.x + 8.0f, params_rect.y + 8.0f,
+                               params_rect.w - 16.0f, 24.0f));
+                if (Widget *widget = ui.find("fx.params.empty")) widget->enabled = false;
+            } else {
+                const FxPluginDesc *desc = fx_plugin_for(app, fx->plugin_uri);
+                const int selected_index = app.fx.master
+                    ? app.project.master.selected_fx_index
+                    : (find_track_model(app, app.fx.track)
+                           ? find_track_model(app, app.fx.track)->selected_fx_index
+                           : -1);
+                auto port_value_for = [fx](const FxControlDesc &control,
+                                           float fallback) {
+                    for (const FxPort &port : fx->ports) {
+                        if (port.symbol == control.symbol) {
+                            return static_cast<float>(port.value);
+                        }
+                    }
+                    return fallback;
+                };
+                int slot = 0;
+                if (desc) {
+                    for (const FxControlDesc &control : desc->controls) {
+                        if (slot >= 12) break;
+                        const int col = slot % 3;
+                        const int row = slot / 3;
+                        const float cx = params_rect.x + 10.0f +
+                                         static_cast<float>(col) * 120.0f;
+                        const float cy = params_rect.y + 10.0f +
+                                         static_cast<float>(row) * 124.0f;
+                        if (control.min_value < control.max_value && !control.trigger) {
+                            const float current =
+                                port_value_for(control, control.default_value);
+                            char value[32];
+                            std::snprintf(value, sizeof(value), "%.2f", current);
+                            const std::string id = "fx.param." +
+                                std::to_string(app.fx.master ? 0 : app.fx.track) + "." +
+                                std::to_string(selected_index) + "." +
+                                control.symbol;
+                            ui.vslider(id.c_str(), value,
+                                       rect(cx, cy, 34.0f, 92.0f),
+                                       control.min_value, control.max_value,
+                                       current,
+                                       [&app, fx, control](Widget &widget) {
+                                           set_fx_port(app, fx, control, widget.value);
+                                       });
+                        } else {
+                            bool active = false;
+                            for (const FxPort &port : fx->ports) {
+                                if (port.symbol == control.symbol) {
+                                    active = port.value > 0.5f;
+                                    break;
+                                }
+                            }
+                            ui.toggle(("fx.toggle." +
+                                       std::to_string(app.fx.master ? 0 : app.fx.track) +
+                                       "." + std::to_string(selected_index) + "." +
+                                       control.symbol).c_str(),
+                                      control.name.c_str(),
+                                      rect(cx, cy, 108.0f, 24.0f), active,
+                                      kThemeAccentGreen,
+                                      [&app, fx, control](Widget &widget) {
+                                          set_fx_port(app, fx, control,
+                                                      widget.value_bool ? 1.0f : 0.0f);
+                                      });
+                        }
+                        ++slot;
+                    }
+                }
+                if (desc && desc->accepts_path) {
+                    const std::string path_label = fx->atom_path.empty()
+                        ? "Select file..." : fs::path(fx->atom_path).filename().string();
+                    ui.button("fx.path.open", ("FILE: " + path_label).c_str(),
+                              rect(params_rect.x + 10.0f,
+                                   params_rect.y + params_rect.h - 34.0f,
+                                   params_rect.w - 20.0f, 26.0f),
+                              [&app, selected_index](Widget &) {
+                                  open_fx_path_popup(app, app.fx.master,
+                                                     app.fx.track, selected_index);
+                              });
+                }
+            }
+
+            std::vector<std::string> plugin_names;
+            plugin_names.reserve(app.plugins.size());
+            for (const FxPluginDesc &plugin : app.plugins) {
+                plugin_names.push_back(plugin.name + " - " + plugin.author);
+            }
+            if (plugin_names.empty()) plugin_names.push_back("No LV2 plugins found.");
+            ui.list("fx.plugins", plugin_names, -1,
+                    rect(plugins_rect.x + 4.0f, plugins_rect.y + 4.0f,
+                         plugins_rect.w - 8.0f, plugins_rect.h - 8.0f),
+                    [&app](Widget &widget) {
+                        if (widget.selected_item < 0 ||
+                            static_cast<std::size_t>(widget.selected_item) >=
+                                app.plugins.size()) {
+                            return;
+                        }
+                        add_fx(app, app.plugins[
+                            static_cast<std::size_t>(widget.selected_item)].uri);
+                    });
+        }
+        ui.end_popup();
+    }
+
+    if (app.fx.path_popup && ui.popup_open("fx.path.popup")) {
+        const Rect popup = rect(static_cast<float>(app.fb_width) * 0.5f - 220.0f,
+                                static_cast<float>(app.fb_height) * 0.5f - 70.0f,
+                                440.0f, 140.0f);
+        ui.begin_popup("fx.path.popup", popup, true);
+        ui.text_field("fx.path.text", app.fx.path_buffer.c_str(),
+                      rect(popup.x + 10.0f, popup.y + 12.0f,
+                           popup.w - 20.0f, 30.0f),
+                      [&app](Widget &widget) {
+                          app.fx.path_buffer = widget.text;
+                          if (widget.activation == 1) apply_fx_path_popup(app);
+                      });
+        ui.button("fx.path.cancel", "CANCEL",
+                  rect(popup.x + 20.0f, popup.y + 98.0f, 90.0f, 26.0f),
+                  [&app](Widget &) {
+                      app.fx.path_popup = false;
+                      app.ui.close_popup("fx.path.popup");
+                  });
+        ui.button("fx.path.browse", "BROWSE",
+                  rect(popup.x + 132.0f, popup.y + 98.0f, 90.0f, 26.0f),
+                  [&app](Widget &) {
+                      app.fx.path_popup = false;
+                      app.ui.close_popup("fx.path.popup");
+                      open_file_browser_chooser(app, app.fx.path_master,
+                                                app.fx.path_track,
+                                                app.fx.path_index);
+                  });
+        ui.button("fx.path.ok", "OK",
+                  rect(popup.x + 330.0f, popup.y + 98.0f, 90.0f, 26.0f),
+                  [&app](Widget &) { apply_fx_path_popup(app); });
+        ui.end_popup();
+    }
+
+    if (!app.status.empty() && glfwGetTime() < app.status_until) {
+        const float width = std::min(520.0f, toolbar.w - 40.0f);
+        ui.button("status.toast", app.status.c_str(),
+                  rect(toolbar.w * 0.5f - width * 0.5f,
+                       toolbar.h + 8.0f, width, 26.0f));
+        if (Widget *widget = ui.find("status.toast")) widget->enabled = false;
     }
 
     const float master_y = master.y + 14.0f;
@@ -1001,7 +1983,9 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
 
 void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     App *app = app_from_window(window);
-    if (!app || !app->editor || app->ui.any_popup_open()) return;
+    if (!app) return;
+    if (app->ui.wheel(xoffset, yoffset)) return;
+    if (!app->editor || app->ui.any_popup_open()) return;
 
     int window_width = 0;
     int window_height = 0;
@@ -1031,7 +2015,7 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
         const float local_x = clampf(fx - a.x, 0.0f, a.w);
         const double anchor_beat =
             arr.scroll_beats() + static_cast<double>(local_x / arr.pixels_per_beat());
-        const float factor = yoffset > 0.0 ? 1.15f : 1.0f / 1.15f;
+        const float factor = yoffset > 0.0 ? 1.0f / 1.15f : 1.15f;
         arr.set_pixels_per_beat(arr.pixels_per_beat() * factor);
         const double new_scroll =
             anchor_beat - static_cast<double>(local_x / arr.pixels_per_beat());
@@ -1043,12 +2027,12 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
         const float units = xoffset != 0.0 ? static_cast<float>(xoffset)
                                            : static_cast<float>(yoffset);
         const float pan = units * 40.0f / arr.pixels_per_beat();
-        arr.set_scroll_beats(arr.scroll_beats() + pan);
+        arr.set_scroll_beats(arr.scroll_beats() - pan);
     } else if (yoffset != 0.0 &&
                (point_in(a, fx, fy) ||
                 point_in(app->layout.track_headers, fx, fy))) {
         arr.set_vertical_scroll(
-            arr.vertical_scroll() -
+            arr.vertical_scroll() +
                 static_cast<float>(yoffset) * arr.track_height() * 0.5f,
             a.h);
     } else {
@@ -1112,6 +2096,8 @@ int main(int argc, char **argv) {
                      publish_error.c_str());
     }
     bind_ui_shortcuts(app);
+    load_fx_plugins(app);
+    refresh_recent_projects(app);
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);

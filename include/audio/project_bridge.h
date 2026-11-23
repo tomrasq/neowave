@@ -30,6 +30,10 @@ public:
      * only after the engine can no longer render. */
     void unpublish();
     void clear();
+    /* Drop only cached FX instances after opening a different project. Snapshot
+     * owners keep their shared runtimes alive until the audio thread retires
+     * them, so this is safe while the engine is running. */
+    void clear_fx_cache();
     /* Convenience for engines with no concurrent callback. */
     void detach();
 

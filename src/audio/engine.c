@@ -463,6 +463,12 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
 
     if (inject_panic) engine->fx_panic_pending = false;
 
+    if (project && project->master_fx.process) {
+        project->master_fx.process(project->master_fx.runtime,
+                                   left + buffer_offset, right + buffer_offset,
+                                   frames, NULL, 0);
+    }
+
     const float master = effective_master(engine, project);
     for (uint32_t f = 0; f < frames; ++f) {
         left[f + buffer_offset] *= master;

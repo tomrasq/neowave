@@ -29,6 +29,33 @@ typedef struct NwFxChainSpec {
     uint32_t count;
 } NwFxChainSpec;
 
+typedef struct NwFxControlInfo {
+    char symbol[128];
+    char name[128];
+    float min_value;
+    float max_value;
+    float default_value;
+    bool is_trigger;
+} NwFxControlInfo;
+
+typedef struct NwFxPluginInfo {
+    char uri[512];
+    char name[256];
+    char author[256];
+    char path[512];
+    bool has_audio_output;
+    bool handles_midi;
+    bool accepts_path;
+    uint32_t control_count;
+    NwFxControlInfo *controls;
+} NwFxPluginInfo;
+
+/* UI-thread plugin discovery and control metadata. The caller owns `out` and
+ * must free control arrays with nw_fx_plugin_info_clear(). */
+uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out, char *error, uint32_t error_size);
+void nw_fx_plugin_info_clear(NwFxPluginInfo *info, uint32_t count);
+bool nw_fx_library_path(NwFxPluginInfo *info, const char *path);
+
 /* All functions below except nw_fx_runtime_process() are UI-thread only. */
 NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
                                   uint32_t sample_rate);

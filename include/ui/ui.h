@@ -117,6 +117,8 @@ struct Widget {
 
     std::string text;
     std::size_t cursor = 0;
+    /* 1 when on_change was caused by Enter in a text field. */
+    int activation = 0;
 
     std::vector<std::string> items;
     int selected_item = -1;
@@ -125,7 +127,9 @@ struct Widget {
     float scroll_max = 1.0f;
     float visible_ratio = 0.25f;
     bool compact = false;
+    bool vertical_slider = false;
     int precision = 2;
+    int list_scroll = 0;
 
     std::function<void(Widget &)> on_change;
 };
@@ -152,6 +156,10 @@ public:
                    float min_value, float max_value, float initial,
                    std::function<void(Widget &)> on_change = {},
                    bool compact = false, int precision = 2);
+    Widget &vslider(const char *id, const char *label, Rect r,
+                    float min_value, float max_value, float initial,
+                    std::function<void(Widget &)> on_change = {},
+                    int precision = 2);
     Widget &text_field(const char *id, const char *initial, Rect r,
                        std::function<void(Widget &)> on_change = {});
     Widget &list(const char *id, const std::vector<std::string> &items,
@@ -173,6 +181,8 @@ public:
 
     void set_toggle(const char *id, bool value);
     void set_text(const char *id, const std::string &text);
+    void set_list_scroll(const char *id, int scroll);
+    int list_scroll(const char *id) const;
     void set_radio_selected(const char *group, int selected);
     int radio_selected(const char *group) const;
 
@@ -184,6 +194,7 @@ public:
     void open_popup(const char *id, Rect r, bool modal = false);
     void close_popup(const char *id);
     void close_top_popup();
+    void close_all_popups();
     bool popup_open(const char *id) const;
     bool any_popup_open() const { return !popups_.empty(); }
     bool any_modal_popup() const;
@@ -192,6 +203,7 @@ public:
                        std::function<void()> fn);
     bool key_event(UiKey key, int mods = 0, bool press = true);
     bool text_event(const char *text);
+    bool wheel(float xoffset, float yoffset);
 
     void inject_mouse(const UiInput &input);
     bool inject_key(UiKey key, int mods = 0);
@@ -230,7 +242,7 @@ private:
     Widget &add_or_update(const Widget &spec, bool reset_value);
 
     void process_events();
-    void update_slider(Widget &widget, float mouse_x);
+    void update_slider(Widget &widget, float mouse_x, float mouse_y);
     void update_scrollbar(Widget &widget, float mouse_x, float mouse_y);
     void activate(Widget &widget);
     void handle_text_key(Widget &widget, UiKey key, int mods);

@@ -1,6 +1,9 @@
 #include "io/wav.h"
 
+#include "model/project.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -267,6 +270,64 @@ bool split_stereo(const WavBuffer &source, std::vector<float> *left,
         (*left)[i] = source.samples[i * static_cast<std::size_t>(source.channels)];
         (*right)[i] = source.samples[i * static_cast<std::size_t>(source.channels) + 1];
     }
+    return true;
+}
+
+bool build_wav_import_clip(const WavBuffer &source, int target_rate,
+                           double start_time, const std::string &source_name,
+                           ProjectModel *project, ClipModel *out,
+                           std::string *error) {
+    if (!project || !out) return set_error(error, "null import target");
+    if (source.channels <= 0 || source.sample_rate <= 0 ||
+        source.samples.empty()) {
+        return set_error(error, "invalid WAV data");
+    }
+    if (target_rate <= 0) return set_error(error, "invalid sample rate");
+
+    const std::size_t frames = source.frame_count();
+    if (frames == 0) return set_error(error, "empty WAV file");
+
+    const double ratio =
+        static_cast<double>(target_rate) / static_cast<double>(source.sample_rate);
+    const std::size_t out_frames =
+        std::max<std::size_t>(1, static_cast<std::size_t>(
+                                     std::llround(static_cast<double>(frames) * ratio)));
+
+    ClipModel clip;
+    clip.id = project->allocate_id();
+    clip.kind = ClipKind::Audio;
+    clip.stereo = false;
+    clip.start_time = std::max(0.0, start_time);
+    clip.offset = 0.0;
+    clip.duration = static_cast<double>(out_frames) /
+                    static_cast<double>(target_rate);
+    clip.active_length = static_cast<std::int64_t>(out_frames);
+    clip.audio_sample_rate = target_rate;
+    clip.audio_channels = 1;
+    clip.wav_file = source_name;
+    clip.audio_left.resize(out_frames);
+
+    const std::size_t channels = static_cast<std::size_t>(source.channels);
+    for (std::size_t i = 0; i < out_frames; ++i) {
+        const double position =
+            static_cast<double>(i) / ratio;
+        const std::size_t low =
+            std::min(frames - 1, static_cast<std::size_t>(std::floor(position)));
+        const std::size_t high =
+            std::min(frames - 1, low + 1);
+        const float mix =
+            static_cast<float>(position - std::floor(position));
+        double sum = 0.0;
+        for (std::size_t c = 0; c < channels; ++c) {
+            const float a = source.samples[low * channels + c];
+            const float b = source.samples[high * channels + c];
+            sum += static_cast<double>(a + (b - a) * mix);
+        }
+        clip.audio_left[i] = static_cast<float>(sum / static_cast<double>(channels));
+    }
+    generate_peaks(clip.audio_left, &clip.peaks);
+
+    *out = std::move(clip);
     return true;
 }
 

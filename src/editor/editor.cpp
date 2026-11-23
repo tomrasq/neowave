@@ -284,6 +284,10 @@ void Editor::apply_command(const EditCommand &command) {
         if (project_) project_->loop = edit->after;
     } else if (const auto *edit = std::get_if<SetTempoEdit>(&command)) {
         if (project_) project_->tempo = edit->after;
+    } else if (const auto *edit = std::get_if<InsertTrack>(&command)) {
+        insert_track(*edit);
+    } else if (const auto *edit = std::get_if<RemoveTrack>(&command)) {
+        erase_track(edit->track.id);
     }
 }
 
@@ -326,6 +330,10 @@ void Editor::revert_command(const EditCommand &command) {
         if (project_) project_->loop = edit->before;
     } else if (const auto *edit = std::get_if<SetTempoEdit>(&command)) {
         if (project_) project_->tempo = edit->before;
+    } else if (const auto *edit = std::get_if<InsertTrack>(&command)) {
+        erase_track(edit->track.id);
+    } else if (const auto *edit = std::get_if<RemoveTrack>(&command)) {
+        insert_track(InsertTrack{edit->index, edit->track});
     }
 }
 
@@ -344,6 +352,24 @@ void Editor::erase_clip(const RemoveClip &edit) {
         std::remove_if(track->clips.begin(), track->clips.end(),
                        [&](const ClipModel &clip) { return clip.id == edit.clip_id; }),
         track->clips.end());
+}
+
+void Editor::insert_track(const InsertTrack &edit) {
+    if (!project_) return;
+    const std::size_t index = std::min(edit.index, project_->tracks.size());
+    project_->tracks.insert(project_->tracks.begin() +
+                                static_cast<std::ptrdiff_t>(index),
+                            edit.track);
+}
+
+void Editor::erase_track(StableId track_id) {
+    if (!project_) return;
+    project_->tracks.erase(
+        std::remove_if(project_->tracks.begin(), project_->tracks.end(),
+                       [&](const TrackModel &track) {
+                           return track.id == track_id;
+                       }),
+        project_->tracks.end());
 }
 
 double Editor::snap_time(double time, bool bypass) const {
@@ -777,6 +803,90 @@ EditFlags Editor::set_track_mix(StableId track_id, const TrackMix &after) {
     apply_command(edit);
     return push_batch("Set Track Mix", {edit}, before,
                       kEditStaticDirty | kEditPublishAudio);
+}
+
+EditFlags Editor::add_clip(StableId track_id, const ClipModel &clip,
+                           std::string *error) {
+    TrackModel *track = find_track(track_id);
+    if (!track) {
+        if (error) *error = "track not found";
+        return kEditNone;
+    }
+    if (track->clips.size() >= MAX_TRACK_CLIPS) {
+        if (error) *error = "track is full";
+        return kEditNone;
+    }
+
+    const EditorSelection before = selection_;
+    InsertClip edit;
+    edit.track_id = track_id;
+    edit.index = track->clips.size();
+    edit.clip = clip;
+    if (edit.clip.id == kInvalidStableId) edit.clip.id = project_->allocate_id();
+
+    apply_command(edit);
+    select_clip(track_id, edit.clip.id, false);
+    return push_batch("Import WAV", {edit}, before,
+                      kEditStaticDirty | kEditPublishAudio | kEditFlushVoices);
+}
+
+EditFlags Editor::add_track(const TrackModel &track) {
+    if (!project_) return kEditNone;
+    const EditorSelection before = selection_;
+    InsertTrack edit;
+    edit.index = project_->tracks.size();
+    edit.track = track;
+    if (edit.track.id == kInvalidStableId) edit.track.id = project_->allocate_id();
+    if (edit.track.name.empty()) {
+        edit.track.name = "Track " +
+                          std::to_string(project_->tracks.size() + 1);
+    }
+    apply_command(edit);
+    return push_batch("Add Track", {edit}, before,
+                      kEditStaticDirty | kEditPublishAudio | kEditFlushVoices);
+}
+
+EditFlags Editor::remove_track(StableId track_id, std::string *error) {
+    if (!project_) {
+        if (error) *error = "null project";
+        return kEditNone;
+    }
+    const int index = track_index(track_id);
+    if (index < 0) {
+        if (error) *error = "track not found";
+        return kEditNone;
+    }
+
+    const EditorSelection before = selection_;
+    RemoveTrack edit;
+    edit.index = static_cast<std::size_t>(index);
+    edit.track = project_->tracks[static_cast<std::size_t>(index)];
+
+    /* The removed TrackModel copy retains its clips, so one RemoveTrack
+     * command is sufficient for both undo and redo. */
+    std::vector<EditCommand> commands{edit};
+
+    EditorSelection after = selection_;
+    if (after.primary_track_id == track_id) {
+        after.primary_track_id = kInvalidStableId;
+        after.primary_clip_id = kInvalidStableId;
+    }
+    after.clip_ids.erase(
+        std::remove_if(after.clip_ids.begin(), after.clip_ids.end(),
+                       [&](StableId clip_id) {
+                           for (const ClipModel &clip : edit.track.clips) {
+                               if (clip.id == clip_id) return true;
+                           }
+                           return false;
+                       }),
+        after.clip_ids.end());
+    restore_selection(after);
+    apply_command(edit);
+    const EditFlags result = push_batch("Remove Track", commands, before,
+                                        kEditStaticDirty | kEditPublishAudio |
+                                            kEditFlushVoices);
+    restore_selection(after);
+    return result;
 }
 
 EditFlags Editor::set_master_mix(const MasterMix &after) {
