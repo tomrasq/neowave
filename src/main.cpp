@@ -165,8 +165,9 @@ int main(int argc, char **argv) {
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
-    GLFWwindow *window = glfwCreateWindow(1280, 720,
+    GLFWwindow *window = glfwCreateWindow(1680, 940,
                                           "Neowave PoC - Retained UI",
                                           nullptr, nullptr);
     if (!window) {
@@ -187,12 +188,13 @@ int main(int argc, char **argv) {
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
+    glfwSetWindowSizeLimits(window, 640, 360, GLFW_DONT_CARE, GLFW_DONT_CARE);
     glfwSetWindowUserPointer(window, &app);
     glfwSetKeyCallback(window, key_callback);
 
     glfwGetFramebufferSize(window, &app.fb_width, &app.fb_height);
-    if (app.fb_width <= 0) app.fb_width = 1280;
-    if (app.fb_height <= 0) app.fb_height = 720;
+    if (app.fb_width <= 0) app.fb_width = 1680;
+    if (app.fb_height <= 0) app.fb_height = 940;
 
     app.layout = compute_layout(app.fb_width, app.fb_height);
     if (!app.fbo.init(app.fb_width, app.fb_height)) {

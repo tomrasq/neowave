@@ -1,3 +1,5 @@
 *.o
 neowave-poc
+project-dump
+phase1-tests
 .DS_Store
