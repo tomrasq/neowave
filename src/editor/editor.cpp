@@ -1,5 +1,7 @@
 #include "editor/editor.h"
 
+#include "audio/midi_bounce.h"
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -702,6 +704,65 @@ EditFlags Editor::split_selected_at(double time) {
     for (const EditCommand &command : commands) apply_command(command);
     restore_selection(after);
     return push_batch("Split Clip", std::move(commands), before,
+                      kEditStaticDirty | kEditPublishAudio | kEditFlushVoices);
+}
+
+EditFlags Editor::bounce_selected_midi_clip(uint32_t sample_rate,
+                                             std::string *error) {
+    auto fail = [error](const char *message) {
+        if (error) *error = message;
+        return kEditNone;
+    };
+    if (!project_) return fail("no project");
+
+    TrackModel *track = nullptr;
+    const ClipModel *source =
+        find_clip(selection_.primary_track_id, selection_.primary_clip_id,
+                  &track);
+    if (!source || !track) return fail("no clip selected");
+    if (source->kind != ClipKind::Midi) return fail("clip is not MIDI");
+    if (track->clips.size() >= MAX_TRACK_CLIPS) {
+        return fail("track is full");
+    }
+
+    const MidiBounceResult bounce =
+        bounce_midi_clip(*project_, track->id, source->id, sample_rate);
+    if (!bounce.ok) return fail(bounce.error.c_str());
+    if (bounce.left.empty()) return fail("bounce produced no audio");
+
+    const int source_index = clip_index(track->id, source->id);
+    if (source_index < 0) return fail("clip not found");
+
+    ClipModel bounced;
+    bounced.id = project_->allocate_id();
+    bounced.kind = ClipKind::Audio;
+    bounced.stereo = true;
+    bounced.start_time = source->start_time + source->duration;
+    bounced.offset = 0.0;
+    bounced.duration =
+        static_cast<double>(bounce.left.size()) / static_cast<double>(sample_rate);
+    bounced.active_length = static_cast<std::int64_t>(bounce.left.size());
+    bounced.audio_sample_rate = static_cast<int>(sample_rate);
+    bounced.audio_channels = 2;
+    bounced.audio_left = std::move(bounce.left);
+    bounced.audio_right = std::move(bounce.right);
+    generate_peaks(bounced.audio_left, &bounced.peaks);
+    generate_peaks(bounced.audio_right, &bounced.peaks_r);
+
+    const EditorSelection before = selection_;
+    InsertClip edit;
+    edit.track_id = track->id;
+    edit.index = static_cast<std::size_t>(source_index + 1);
+    edit.clip = bounced;
+    apply_command(edit);
+
+    selection_.primary_track_id = track->id;
+    selection_.primary_clip_id = bounced.id;
+    selection_.clip_ids.clear();
+    selection_.clip_ids.push_back(bounced.id);
+    sync_selection_flags();
+
+    return push_batch("Bounce MIDI Clip", {edit}, before,
                       kEditStaticDirty | kEditPublishAudio | kEditFlushVoices);
 }
 

@@ -1,5 +1,7 @@
 #include "audio/project_bridge.h"
 
+#include "audio/engine.h"
+
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -12,6 +14,7 @@ struct AudioBridge::SnapshotOwner {
     std::vector<NwRtClip> clips;
     std::vector<NwRtMidiNote> notes;
     std::vector<float> pcm;
+    std::vector<std::shared_ptr<NwFxRuntime>> fx_runtimes;
     NwRtProject project{};
 };
 
@@ -30,6 +33,7 @@ void AudioBridge::unpublish() {
 
 void AudioBridge::clear() {
     retired_.clear();
+    fx_cache_.clear();
 }
 
 void AudioBridge::detach() {
@@ -42,6 +46,9 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
         if (error) *error = "null audio engine";
         return false;
     }
+
+    const uint32_t rate = nw_audio_sample_rate(engine_);
+    const int rate_i = static_cast<int>(rate);
 
     std::size_t clip_count = 0;
     std::size_t note_count = 0;
@@ -75,19 +82,82 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
         rt_track.solo = track.solo;
         rt_track.clip_count = static_cast<uint32_t>(track.clips.size());
 
+        /* LV2 instances are stateful, so keep them alive across publishes whose
+         * enabled chain is unchanged. Old owners retire them only after the
+         * audio thread has completed a later generation. */
+        std::string fx_signature;
+        for (const FxEntry &fx : track.fx_chain) {
+            if (!fx.enabled || fx.plugin_uri.empty()) continue;
+            fx_signature += std::to_string(fx.id) + ':' + fx.plugin_uri;
+            for (const FxPort &port : fx.ports) {
+                fx_signature += '|' + port.symbol + '=' +
+                                std::to_string(port.value);
+            }
+            fx_signature += ';';
+        }
+
+        std::vector<NwFxSpec> fx_specs;
+        std::vector<std::vector<std::string>> fx_symbols;
+        std::vector<std::vector<const char *>> fx_symbol_ptrs;
+        std::vector<std::vector<float>> fx_values;
+        fx_specs.reserve(track.fx_chain.size());
+        fx_symbols.reserve(track.fx_chain.size());
+        fx_symbol_ptrs.reserve(track.fx_chain.size());
+        fx_values.reserve(track.fx_chain.size());
+        for (const FxEntry &fx : track.fx_chain) {
+            if (!fx.enabled || fx.plugin_uri.empty()) continue;
+            fx_symbols.emplace_back();
+            fx_symbol_ptrs.emplace_back();
+            fx_values.emplace_back();
+            for (const FxPort &port : fx.ports) {
+                fx_symbols.back().push_back(port.symbol);
+                fx_values.back().push_back(static_cast<float>(port.value));
+            }
+            for (const std::string &symbol : fx_symbols.back()) {
+                fx_symbol_ptrs.back().push_back(symbol.c_str());
+            }
+            NwFxSpec spec{};
+            spec.id = fx.id;
+            spec.plugin_uri = fx.plugin_uri.c_str();
+            spec.port_symbols = fx_symbol_ptrs.back().data();
+            spec.port_values = fx_values.back().data();
+            spec.port_count = static_cast<uint32_t>(fx.ports.size());
+            fx_specs.push_back(spec);
+        }
+
+        FxCacheEntry &cached = fx_cache_[track.id];
+        if (!cached.runtime || cached.signature != fx_signature) {
+            NwFxChainSpec chain{fx_specs.empty() ? nullptr : fx_specs.data(),
+                                static_cast<uint32_t>(fx_specs.size())};
+            cached.runtime = std::shared_ptr<NwFxRuntime>(
+                nw_fx_runtime_create(&chain, rate), nw_fx_runtime_destroy);
+            cached.signature = fx_signature;
+        }
+        if (cached.runtime) {
+            owner->fx_runtimes.push_back(cached.runtime);
+            rt_track.fx.runtime = cached.runtime.get();
+            rt_track.fx.process = &nw_fx_runtime_process;
+            rt_track.fx.handles_midi =
+                nw_fx_runtime_handles_midi(cached.runtime.get()) != 0;
+        }
+
         for (const ClipModel &clip : track.clips) {
             NwRtClip rt_clip{};
             rt_clip.id = clip.id;
             rt_clip.kind = clip.kind == ClipKind::Midi ? NW_RT_CLIP_MIDI
                                                        : NW_RT_CLIP_AUDIO;
             rt_clip.stereo = clip.stereo;
-            rt_clip.start_sample = clip.start_samples(DEFAULT_SAMPLE_RATE);
-            rt_clip.offset_samples = seconds_to_samples(clip.offset,
-                                                        DEFAULT_SAMPLE_RATE);
+            rt_clip.start_sample = clip.start_samples(rate_i);
+            rt_clip.offset_samples = seconds_to_samples(clip.offset, rate_i);
             rt_clip.active_length = clip.active_length;
             rt_clip.frame_count = static_cast<uint32_t>(clip.frame_count());
 
             if (clip.kind == ClipKind::Midi) {
+                /* MIDI clip length is a time span, so derive its sample length
+                 * at the engine's runtime rate rather than the stored default. */
+                rt_clip.active_length =
+                    seconds_to_samples(clip.duration, rate_i);
+
                 const std::size_t note_base = owner->notes.size();
                 for (const MidiNote &note : clip.notes) {
                     NwRtMidiNote rt_note{};
@@ -97,8 +167,9 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
                     rt_note.velocity = note.velocity;
                     owner->notes.push_back(rt_note);
                 }
-                rt_clip.notes = owner->notes.data() + note_base;
-                rt_clip.note_count = static_cast<uint32_t>(clip.notes.size());
+                rt_clip.midi.notes = owner->notes.data() + note_base;
+                rt_clip.midi.note_count =
+                    static_cast<uint32_t>(clip.notes.size());
             } else if (clip.has_audio_data()) {
                 const std::size_t pcm_base = owner->pcm.size();
                 owner->pcm.insert(owner->pcm.end(), clip.audio_left.begin(),
@@ -124,7 +195,7 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
 
     NwRtProject &snapshot = owner->project;
     snapshot.generation = owner->generation;
-    snapshot.sample_rate = DEFAULT_SAMPLE_RATE;
+    snapshot.sample_rate = rate;
     snapshot.tempo = project.tempo;
     snapshot.time_signature_numerator = project.time_signature_numerator;
     snapshot.time_signature_denominator = project.time_signature_denominator;
@@ -179,6 +250,11 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
 
     ++next_generation_;
     return true;
+}
+
+NwFxRuntime *AudioBridge::fx_runtime(uint64_t track_id) const {
+    const auto it = fx_cache_.find(track_id);
+    return it == fx_cache_.end() ? nullptr : it->second.runtime.get();
 }
 
 void AudioBridge::reclaim() {

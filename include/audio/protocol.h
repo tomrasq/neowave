@@ -21,6 +21,7 @@ typedef enum NwAudioCommandKind {
     NW_AUDIO_CMD_SET_PLAYING,
     NW_AUDIO_CMD_RESET_TRANSPORT,
     NW_AUDIO_CMD_SET_TRANSPORT_TIME,
+    NW_AUDIO_CMD_SET_SAMPLE_RATE,
     NW_AUDIO_CMD_SET_TEMPO,
     NW_AUDIO_CMD_SET_TIME_SIGNATURE,
     NW_AUDIO_CMD_SET_TRACK_MIX,
@@ -42,6 +43,10 @@ typedef struct NwAudioCommand {
             bool playing;
             double time;
         } transport;
+
+        struct {
+            uint32_t rate;
+        } sample_rate;
 
         struct {
             double tempo;

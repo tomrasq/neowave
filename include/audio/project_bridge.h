@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "audio/engine.h"
+#include "audio/fx_runtime.h"
 #include "audio/rt_snapshot.h"
 #include "model/project.h"
 
@@ -33,11 +35,19 @@ public:
 
     uint64_t generation() const { return next_generation_ - 1; }
 
+    /* Diagnostics: runtime currently published for a track, if any. */
+    NwFxRuntime *fx_runtime(uint64_t track_id) const;
+
 private:
     struct SnapshotOwner;
+    struct FxCacheEntry {
+        std::string signature;
+        std::shared_ptr<NwFxRuntime> runtime;
+    };
 
     NwAudioEngine *engine_ = nullptr;
     std::vector<std::unique_ptr<SnapshotOwner>> retired_;
+    std::unordered_map<uint64_t, FxCacheEntry> fx_cache_;
     uint64_t next_generation_ = 1;
     uint64_t command_sequence_ = 1;
 };

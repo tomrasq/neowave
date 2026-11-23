@@ -86,8 +86,8 @@ generation with held-note counts and panic on transport reset. Ruler scrubbing
 uses a non-rewinding transport seek command, and structural edits use a
 voice-flush command that stops held notes without moving the clock. Meters and
 transport state are published back to the UI through a seqlock-protected
-`NwAudioSnapshot`. Recording, live inputs, LV2/FX, and offline bounce are
-intentionally not part of this phase.
+`NwAudioSnapshot`. Recording and live inputs remain deferred; LV2 instruments
+and offline bounce are added in Phase 4.
 
 When `./neowave-poc` is started without a path, it publishes a small generated
 sine-wave demo project so playback and meters can be exercised immediately.
@@ -112,12 +112,37 @@ duplicate, split at the playhead, copy/cut/paste, undo/redo, and mix/loop/tempo
 edits. Audio is republished once per committed edit, not for every mouse-move
 sample; selection-only changes only dirty the static arrangement layer.
 Structural edits also enqueue a voice flush. Recording, live inputs, LV2/FX
-editing, MIDI note editing, file import UI, bounce, and OS clipboard integration
-remain deferred.
+editing, MIDI note editing, file import UI, and OS clipboard integration remain
+deferred.
 
 `phase3-tests` covers snapping, multi-clip move clamping, trim limits, history,
 split, clipboard, group selection, nudge, and edit flags. It is included in
 `make test`.
+
+## MIDI engine phase
+
+Phase 4 adds allocation-free MIDI collection at the runtime sample rate,
+per-track held-note counts, and ordered panic events for edit/reset/loop wrap.
+The LV2 host uses lilv only: instances are created on the UI thread and cached
+by stable track ID/chain signature, while the audio callback only calls a
+plain C process function with pre-bound ports and atom buffers. Instruments
+receive note events and panic through an `atom:Sequence`.
+
+`midi-test.nw` loads and plays through its `polysynth` instrument in
+`phase4-tests`, which also checks loop-wrap panic delivery and a non-silent
+stereo result. Preview mode is intentionally omitted; the normal transport
+keeps running while the MIDI editor is open.
+
+Bounce renders the selected MIDI clip through its track's FX chain on a
+separate offline engine, in 512-frame blocks with a fresh instrument state.
+Rendering stops after the source length plus roughly 100 ms of -90 dBFS
+silence, capped at a 30 s tail, and inserts a new stereo `CLIP_AUDIO` directly
+after the source clip as an undoable editor command. `B` triggers it from the
+app; mixer, master FX, and loop points are not part of the bounce.
+
+`phase4-tests` covers MIDI timing, held notes, overlap, panic ordering, runtime
+rate republishing, LV2 playback, loop-wrap panic, and stereo bounce with
+undo/redo. It is included in `make test`.
 
 ## Controls
 
@@ -133,6 +158,7 @@ split, clipboard, group selection, nudge, and edit flags. It is included in
 - `Delete` / `Backspace` — delete selection
 - `S` — split selection at the playhead
 - `G` — toggle snapping
+- `B` — bounce selected MIDI clip to a new stereo audio clip
 - `GRID`, `SNAP`, `UNDO`, `REDO`, `DUPLICATE` buttons — panel actions
 - `ZOOM` slider — rebuild static layer at a new zoom level
 - `WAVE` / `BLOCK` / `NOTES` radio group — switch clip rendering mode
@@ -147,8 +173,14 @@ include/audio/engine.h     C real-time engine API
 include/audio/protocol.h   UI/audio command and snapshot protocol
 include/audio/rt_snapshot.h immutable C POD render snapshot
 include/audio/project_bridge.h UI-owned snapshot publisher
+include/audio/midi_core.h  allocation-free MIDI batch and held-note API
+include/audio/fx_runtime.h C-facing LV2 runtime API
+include/audio/midi_bounce.h offline MIDI render API
 src/audio/engine.c         transport, mixing, MIDI, JACK/manual backends
+src/audio/midi_core.c      MIDI collection and ordered panic events
 src/audio/project_bridge.cpp builds and retires render snapshots
+src/audio/fx_runtime.cpp   lilv host with cached instances and atom ports
+src/audio/midi_bounce.cpp  offline clip render and tail detection
 include/core/json.h        small C++ JSON parser/writer
 src/core/json.cpp          JSON parser/writer implementation
 include/render/            renderer and FBO cache headers
@@ -165,10 +197,12 @@ tools/project_dump.cpp     deterministic headless project dump
 tests/phase1_tests.cpp     compatibility and round-trip checks
 tests/phase2_tests.cpp     real-time core checks
 tests/phase3_tests.cpp     retained editor core checks
+tests/phase4_tests.cpp     MIDI, LV2, and bounce checks
 src/main.cpp               GLFW loop and composition
 ```
 
 This is deliberately not the complete Neowave application yet. Phase 1 focuses
 on compatibility and model structure, Phase 2 on the real-time playback core,
-and Phase 3 on the retained editor layer. Recording, live inputs, FX editing,
-note editing, import UI, bounce, and OS clipboard integration come later.
+Phase 3 on the retained editor layer, and Phase 4 on MIDI/LV2 and bounce.
+Recording, live inputs, FX editing, note editing, import UI, and OS clipboard
+integration come later.
