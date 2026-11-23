@@ -1,5 +1,7 @@
 #include "render/fbo_cache.h"
 
+#include "ui/theme.h"
+
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <GL/gl.h>
@@ -164,7 +166,8 @@ void FboCache::begin() {
     glLoadIdentity();
 
     glDisable(GL_SCISSOR_TEST);
-    glClearColor(0.055f, 0.063f, 0.086f, 1.0f);
+    glClearColor(kThemeBgWindow.r, kThemeBgWindow.g,
+                 kThemeBgWindow.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     glEnable(GL_BLEND);
