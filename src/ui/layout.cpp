@@ -45,4 +45,13 @@ Layout compute_layout(int width, int height) {
     return layout;
 }
 
+Rect clamp_rect(const Rect &r, const Rect &bounds) {
+    const float x0 = std::max(bounds.x, r.x);
+    const float y0 = std::max(bounds.y, r.y);
+    const float x1 = std::min(bounds.x + bounds.w, r.x + r.w);
+    const float y1 = std::min(bounds.y + bounds.h, r.y + r.h);
+    if (x1 <= x0 || y1 <= y0) return rect(x0, y0, 0.0f, 0.0f);
+    return rect(x0, y0, x1 - x0, y1 - y0);
+}
+
 } // namespace nw

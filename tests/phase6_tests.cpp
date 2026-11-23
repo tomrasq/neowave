@@ -1,0 +1,187 @@
+#include "editor/editor.h"
+#include "model/arrangement.h"
+#include "ui/layout.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+using namespace nw;
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void report_failure(const char *file, int line, const std::string &message) {
+    std::cerr << "FAIL " << file << ':' << line << ": " << message << '\n';
+    ++g_failures;
+}
+
+#define CHECK(condition)                                                            \
+    do {                                                                            \
+        ++g_checks;                                                                 \
+        if (!(condition)) {                                                         \
+            report_failure(__FILE__, __LINE__, #condition);                         \
+        }                                                                           \
+    } while (0)
+
+#define CHECK_EQ(actual, expected)                                                  \
+    do {                                                                            \
+        ++g_checks;                                                                 \
+        const long long a_ = static_cast<long long>(actual);                        \
+        const long long e_ = static_cast<long long>(expected);                      \
+        if (a_ != e_) {                                                             \
+            report_failure(__FILE__, __LINE__,                                     \
+                           std::string(#actual) + " == " + #expected +              \
+                               " (got " + std::to_string(a_) + ")");               \
+        }                                                                           \
+    } while (0)
+
+#define CHECK_NEAR(actual, expected, tolerance)                                      \
+    do {                                                                            \
+        ++g_checks;                                                                 \
+        const double a_ = static_cast<double>(actual);                              \
+        const double e_ = static_cast<double>(expected);                            \
+        const double t_ = static_cast<double>(tolerance);                           \
+        if (std::fabs(a_ - e_) > t_) {                                              \
+            report_failure(__FILE__, __LINE__,                                     \
+                           std::string(#actual) + " ~= " + #expected +              \
+                               " (got " + std::to_string(a_) + ")");               \
+        }                                                                           \
+    } while (0)
+
+ProjectModel make_test_project() {
+    ProjectModel project;
+    project.tempo = 120.0;
+    project.loop.enabled = true;
+    project.loop.left = 1.0;
+    project.loop.right = 3.0;
+
+    for (int i = 0; i < 4; ++i) {
+        TrackModel track;
+        track.id = project.allocate_id();
+        track.idx = i;
+        track.name = "TRACK " + std::to_string(i + 1);
+
+        ClipModel clip;
+        clip.id = project.allocate_id();
+        clip.start_time = 0.0;
+        clip.duration = 8.0;
+        clip.active_length = 8 * DEFAULT_SAMPLE_RATE;
+        track.clips.push_back(clip);
+        project.tracks.push_back(track);
+    }
+    return project;
+}
+
+void test_arrangement_sync_and_loop() {
+    ProjectModel project = make_test_project();
+    EditorSelection selection;
+    selection.primary_track_id = project.tracks.front().id;
+    selection.primary_clip_id = project.tracks.front().clips.front().id;
+    selection.add(selection.primary_clip_id);
+
+    Arrangement arrangement;
+    arrangement.sync_from_project(project, selection, project.tempo);
+
+    CHECK_EQ(arrangement.track_count(), 4);
+    CHECK_EQ(arrangement.clip_count(), 4);
+    CHECK_EQ(arrangement.track_id(0), project.tracks[0].id);
+    CHECK_EQ(arrangement.clip_id(0), project.tracks[0].clips[0].id);
+    CHECK(arrangement.clip(0).selected);
+    CHECK(!arrangement.clip(1).selected);
+    CHECK_NEAR(arrangement.beat_from_time(1.0), 2.0, 0.0001);
+    CHECK_NEAR(arrangement.time_from_beat(6.0), 3.0, 0.0001);
+
+    CHECK(arrangement.loop_enabled());
+    CHECK_NEAR(arrangement.loop_start_beat(), 2.0, 0.0001);
+    CHECK_NEAR(arrangement.loop_end_beat(), 6.0, 0.0001);
+
+    project.loop.enabled = false;
+    arrangement.sync_from_project(project, selection, project.tempo);
+    CHECK(!arrangement.loop_enabled());
+}
+
+void test_scroll_bounds() {
+    ProjectModel project = make_test_project();
+    EditorSelection selection;
+    Arrangement arrangement;
+    arrangement.sync_from_project(project, selection, project.tempo);
+
+    const float view_width = 500.0f;
+    const float view_height = 200.0f;
+    CHECK_NEAR(arrangement.max_vertical_scroll(view_height), 392.0f, 0.001f);
+    arrangement.set_vertical_scroll(-20.0f, view_height);
+    CHECK_NEAR(arrangement.vertical_scroll(), 0.0f, 0.001f);
+    arrangement.set_vertical_scroll(1000.0f, view_height);
+    CHECK_NEAR(arrangement.vertical_scroll(), 392.0f, 0.001f);
+
+    arrangement.set_pixels_per_beat(50.0f);
+    CHECK_NEAR(arrangement.visible_beats(static_cast<int>(view_width)), 10.0f,
+               0.001f);
+    arrangement.set_scroll_beats(999.0f);
+    CHECK_NEAR(arrangement.scroll_beats(), 68.0f, 0.001f);
+
+    arrangement.clamp_scroll(static_cast<int>(view_width), view_height);
+    CHECK_NEAR(arrangement.scroll_beats(), 62.0f, 0.001f);
+    CHECK_NEAR(arrangement.vertical_scroll(), 392.0f, 0.001f);
+}
+
+void test_clamp_rect() {
+    const Rect bounds = rect(260.0f, 100.0f, 400.0f, 300.0f);
+
+    const Rect inside = clamp_rect(rect(300.0f, 140.0f, 100.0f, 80.0f), bounds);
+    CHECK_NEAR(inside.x, 300.0f, 0.001f);
+    CHECK_NEAR(inside.y, 140.0f, 0.001f);
+    CHECK_NEAR(inside.w, 100.0f, 0.001f);
+    CHECK_NEAR(inside.h, 80.0f, 0.001f);
+
+    const Rect partial = clamp_rect(rect(200.0f, 60.0f, 300.0f, 200.0f), bounds);
+    CHECK_NEAR(partial.x, 260.0f, 0.001f);
+    CHECK_NEAR(partial.y, 100.0f, 0.001f);
+    CHECK_NEAR(partial.w, 240.0f, 0.001f);
+    CHECK_NEAR(partial.h, 160.0f, 0.001f);
+
+    const Rect outside = clamp_rect(rect(50.0f, 50.0f, 40.0f, 40.0f), bounds);
+    CHECK_NEAR(outside.w, 0.0f, 0.001f);
+    CHECK_NEAR(outside.h, 0.0f, 0.001f);
+}
+
+void test_zoom_anchor_math() {
+    Arrangement arrangement;
+    ProjectModel project = make_test_project();
+    EditorSelection selection;
+    arrangement.sync_from_project(project, selection, project.tempo);
+    arrangement.set_pixels_per_beat(100.0f);
+    arrangement.set_scroll_beats(2.0f);
+
+    const float local_x = 300.0f;
+    const float next_ppb = 150.0f;
+    const double anchor_beat = 2.0 + static_cast<double>(local_x / 100.0f);
+    const float expected_scroll =
+        static_cast<float>(anchor_beat - static_cast<double>(local_x / next_ppb));
+
+    arrangement.set_pixels_per_beat(next_ppb);
+    arrangement.set_scroll_beats(expected_scroll);
+    CHECK_NEAR(arrangement.pixels_per_beat(), 150.0f, 0.001f);
+    CHECK_NEAR(arrangement.scroll_beats(), expected_scroll, 0.001f);
+
+    const double resolved_beat =
+        arrangement.scroll_beats() + static_cast<double>(local_x / next_ppb);
+    CHECK_NEAR(resolved_beat, 5.0, 0.001f);
+}
+
+} // namespace
+
+int main() {
+    test_arrangement_sync_and_loop();
+    test_scroll_bounds();
+    test_clamp_rect();
+    test_zoom_anchor_math();
+
+    std::cout << "phase6: " << g_checks << " checks, " << g_failures
+              << " failures\n";
+    return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

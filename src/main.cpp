@@ -48,11 +48,17 @@ struct App {
     bool static_dirty = true;
     bool recording = false;
     bool ruler_scrubbing = false;
-    bool rubber_band_active = false;
+    bool rubber_band_pressed = false;
+    bool rubber_band_dragging = false;
+    bool rubber_additive = false;
     float rubber_start_x = 0.0f;
     float rubber_start_y = 0.0f;
     float rubber_end_x = 0.0f;
     float rubber_end_y = 0.0f;
+
+    int loop_drag_marker = 0;
+    LoopRegion loop_drag_original{};
+    LoopRegion loop_drag_preview{};
 };
 
 struct ClipHit {
@@ -117,6 +123,8 @@ void error_callback(int error, const char *description) {
     std::fprintf(stderr, "GLFW error %d: %s\n", error, description);
 }
 
+void publish_project(App &app);
+
 void apply_edit_flags(App &app, EditFlags flags) {
     if (flags == kEditNone) return;
     if (flags & kEditStaticDirty) app.static_dirty = true;
@@ -135,7 +143,13 @@ void cancel_active_gestures(App &app) {
         app.editor->cancel_clip_drag();
         app.static_dirty = true;
     }
-    app.rubber_band_active = false;
+    if (app.loop_drag_marker != 0) {
+        app.project.loop = app.loop_drag_original;
+        app.loop_drag_marker = 0;
+        publish_project(app);
+    }
+    app.rubber_band_pressed = false;
+    app.rubber_band_dragging = false;
     app.ruler_scrubbing = false;
     app.overlay.selecting = false;
 }
@@ -204,8 +218,9 @@ int track_at_y(const App &app, float y, bool clamp_to_view) {
     const Rect &a = app.layout.arrange;
     if (!clamp_to_view && (y < a.y || y > a.y + a.h)) return -1;
     const float cy = clamp_to_view ? clampf(y, a.y, a.y + a.h - 1.0f) : y;
-    const int index = static_cast<int>(
-        std::floor((cy - a.y) / app.arrangement.track_height()));
+    const int index = static_cast<int>(std::floor(
+        (cy - a.y + app.arrangement.vertical_scroll()) /
+        app.arrangement.track_height()));
     if (index < 0 || index >= app.arrangement.track_count()) return -1;
     return index;
 }
@@ -250,18 +265,87 @@ void seek_to_x(App &app, float x) {
     nw_audio_set_time(app.audio, time_at_x(app, x));
 }
 
+double snap_time_to_grid(App &app, double seconds) {
+    const double tempo = std::max(1.0, app.arrangement.tempo());
+    const double sixteenth = 15.0 / tempo;
+    return std::max(0.0, std::round(seconds / sixteenth) * sixteenth);
+}
+
+float loop_marker_x(const App &app, int marker) {
+    const double seconds = marker == 1 ? app.project.loop.left
+                                       : app.project.loop.right;
+    const float beat = static_cast<float>(app.arrangement.beat_from_time(seconds));
+    return app.layout.ruler.x +
+           (beat - app.arrangement.scroll_beats()) *
+               app.arrangement.pixels_per_beat();
+}
+
+int loop_marker_at(const App &app, float x, float y) {
+    if (!point_in(app.layout.ruler, x, y) || !app.project.loop.valid() ||
+        !app.project.loop.enabled) {
+        return 0;
+    }
+    if (std::fabs(x - loop_marker_x(app, 1)) <= 8.0f) return 1;
+    if (std::fabs(x - loop_marker_x(app, 2)) <= 8.0f) return 2;
+    return 0;
+}
+
+void update_loop_drag(App &app, float x) {
+    if (app.loop_drag_marker == 0) return;
+    const double snapped = snap_time_to_grid(app, time_at_x(app, x));
+    constexpr double kMinLoopLength = 0.125;
+    LoopRegion next = app.loop_drag_original;
+    if (app.loop_drag_marker == 1) {
+        next.left = std::min(snapped, next.right - kMinLoopLength);
+        next.left = std::max(0.0, next.left);
+    } else {
+        next.right = std::max(snapped, next.left + kMinLoopLength);
+    }
+    app.loop_drag_preview = next;
+    app.project.loop = next;
+    app.static_dirty = true;
+}
+
+void finish_loop_drag(App &app) {
+    if (app.loop_drag_marker == 0) return;
+    const LoopRegion final_region = app.loop_drag_preview;
+    const LoopRegion original_region = app.loop_drag_original;
+    app.project.loop = original_region;
+    app.loop_drag_marker = 0;
+    if (final_region.left != original_region.left ||
+        final_region.right != original_region.right ||
+        final_region.enabled != original_region.enabled) {
+        apply_edit_flags(app, app.editor->set_loop(final_region));
+    } else {
+        app.static_dirty = true;
+    }
+}
+
 Rect normalized_rect(float x0, float y0, float x1, float y1) {
     return rect(std::min(x0, x1), std::min(y0, y1),
                 std::fabs(x1 - x0), std::fabs(y1 - y0));
 }
 
 void finish_rubber_band(App &app) {
-    if (!app.rubber_band_active) return;
-    app.rubber_band_active = false;
+    if (!app.rubber_band_pressed) return;
+    const bool dragged = app.rubber_band_dragging;
+    const bool additive = app.rubber_additive;
+    app.rubber_band_pressed = false;
+    app.rubber_band_dragging = false;
     app.overlay.selecting = false;
 
-    const Rect r = normalized_rect(app.rubber_start_x, app.rubber_start_y,
-                                   app.rubber_end_x, app.rubber_end_y);
+    if (!dragged) {
+        if (!additive) {
+            app.editor->clear_selection();
+            app.static_dirty = true;
+        }
+        return;
+    }
+
+    const Rect r = clamp_rect(
+        normalized_rect(app.rubber_start_x, app.rubber_start_y,
+                        app.rubber_end_x, app.rubber_end_y),
+        app.layout.arrange);
     if (r.w < 4.0f || r.h < 4.0f) return;
 
     const double start_time = time_at_x(app, r.x);
@@ -270,7 +354,11 @@ void finish_rubber_band(App &app) {
     const int last_track = track_at_y(app, r.y + r.h, true);
     if (first_track < 0 || last_track < 0) return;
 
-    app.editor->clear_selection();
+    if (!additive) app.editor->clear_selection();
+
+    bool have_primary = false;
+    StableId primary_track = kInvalidStableId;
+    StableId primary_clip = kInvalidStableId;
     for (int i = 0; i < app.arrangement.clip_count(); ++i) {
         const Clip &clip = app.arrangement.clip(i);
         if (clip.track < first_track || clip.track > last_track) continue;
@@ -278,8 +366,17 @@ void finish_rubber_band(App &app) {
         const double clip_end =
             app.arrangement.time_from_beat(clip.start_beat + clip.length_beats);
         if (clip_end < start_time || clip_start > end_time) continue;
-        app.editor->select_clip(app.arrangement.track_id(clip.track),
-                                clip.id, true);
+
+        const StableId track_id = app.arrangement.track_id(clip.track);
+        app.editor->select_clip(track_id, clip.id, true);
+        if (!have_primary) {
+            primary_track = track_id;
+            primary_clip = clip.id;
+            have_primary = true;
+        }
+    }
+    if (have_primary) {
+        app.editor->select_clip(primary_track, primary_clip, true);
     }
     app.static_dirty = true;
 }
@@ -482,7 +579,10 @@ void declare_ui(App &app) {
     ui.begin_layer(UiLayer::Sidebar);
     for (int i = 0; i < arr.track_count(); ++i) {
         const StableId track_id = arr.track_id(i);
-        const float row_y = headers.y + static_cast<float>(i) * track_step;
+        const float row_y = headers.y + static_cast<float>(i) * track_step -
+                            arr.vertical_scroll();
+        if (row_y + track_step <= headers.y ||
+            row_y >= headers.y + headers.h) continue;
         const float row_h = std::min(track_step, headers.y + headers.h - row_y);
         if (row_h < 24.0f) continue;
 
@@ -678,7 +778,8 @@ void declare_ui(App &app) {
     const bool playing = nw_audio_playing(app.audio) != 0;
     const float icon_size = 28.0f;
     const float icon_y = toolbar.y + (toolbar.h - icon_size) * 0.5f;
-    float x = 14.0f + std::min(210.0f, toolbar.w * 0.34f) + 10.0f;
+    const Rect clock = transport_clock_rect(app.renderer, app.layout);
+    float x = std::max(14.0f, clock.x - 4.0f * (icon_size + 4.0f) - 10.0f);
 
     auto add_transport_icon = [&](const char *id, IconId icon, bool active,
                                   Color active_color,
@@ -709,10 +810,9 @@ void declare_ui(App &app) {
     add_transport_icon("transport.loop", IconId::Loop,
                        app.project.loop.enabled, kThemeAccentBlue,
                        [&app](Widget &widget) {
-                           app.project.loop.enabled = widget.value_bool;
-                           std::string error;
-                           if (app.bridge) app.bridge->publish(app.project, &error);
-                           app.static_dirty = true;
+                           LoopRegion next = app.project.loop;
+                           next.enabled = widget.value_bool;
+                           apply_edit_flags(app, app.editor->set_loop(next));
                        });
 
     if (toolbar.w > 900.0f) {
@@ -803,6 +903,8 @@ void declare_ui(App &app) {
 void rebuild_static_layer(App &app) {
     app.arrangement.sync_from_project(app.project, app.editor->selection(),
                                       app.project.tempo);
+    app.arrangement.clamp_scroll(static_cast<int>(app.layout.arrange.w),
+                                 app.layout.arrange.h);
     if (app.fbo.ok()) {
         app.fbo.begin();
         app.renderer.begin();
@@ -827,8 +929,15 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
         glfwGetKey(window, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS;
 
     if (clicked && over_ruler) {
-        app.ruler_scrubbing = true;
-        seek_to_x(app, mouse_x);
+        const int marker = loop_marker_at(app, mouse_x, mouse_y);
+        if (marker != 0) {
+            app.loop_drag_marker = marker;
+            app.loop_drag_original = app.project.loop;
+            app.loop_drag_preview = app.project.loop;
+        } else {
+            app.ruler_scrubbing = true;
+            seek_to_x(app, mouse_x);
+        }
     } else if (clicked && over_arrange) {
         const ClipHit hit = hit_test_clip(app, mouse_x, mouse_y);
         if (hit.valid()) {
@@ -837,21 +946,23 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
             editor.begin_clip_drag(hit.track_id, hit.clip_id, hit.mode,
                                    time_at_x(app, mouse_x));
         } else {
-            if (!additive) {
-                editor.clear_selection();
-                app.static_dirty = true;
-            }
-            app.rubber_band_active = true;
+            app.rubber_band_pressed = true;
+            app.rubber_band_dragging = false;
+            app.rubber_additive = additive;
             app.rubber_start_x = mouse_x;
             app.rubber_start_y = mouse_y;
             app.rubber_end_x = mouse_x;
             app.rubber_end_y = mouse_y;
-            app.overlay.selecting = true;
+            app.overlay.selecting = false;
             app.overlay.selection_rect = rect(mouse_x, mouse_y, 0.0f, 0.0f);
         }
     }
 
     if (mouse_down && app.ruler_scrubbing) seek_to_x(app, mouse_x);
+
+    if (mouse_down && app.loop_drag_marker != 0) {
+        update_loop_drag(app, mouse_x);
+    }
 
     if (mouse_down && editor.dragging()) {
         if (editor.drag_clip_to(time_at_x(app, mouse_x), bypass_snap) != kEditNone) {
@@ -859,11 +970,23 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
         }
     }
 
-    if (mouse_down && app.rubber_band_active) {
-        app.rubber_end_x = mouse_x;
-        app.rubber_end_y = mouse_y;
-        app.overlay.selection_rect = normalized_rect(
-            app.rubber_start_x, app.rubber_start_y, mouse_x, mouse_y);
+    if (mouse_down && app.rubber_band_pressed) {
+        const float dx = mouse_x - app.rubber_start_x;
+        const float dy = mouse_y - app.rubber_start_y;
+        if (!app.rubber_band_dragging && dx * dx + dy * dy >= 9.0f) {
+            app.rubber_band_dragging = true;
+        }
+        if (app.rubber_band_dragging) {
+            const Rect &a = app.layout.arrange;
+            app.rubber_end_x = clampf(mouse_x, a.x, a.x + a.w);
+            app.rubber_end_y = clampf(mouse_y, a.y, a.y + a.h);
+            app.overlay.selection_rect = clamp_rect(
+                normalized_rect(app.rubber_start_x, app.rubber_start_y,
+                                app.rubber_end_x, app.rubber_end_y),
+                a);
+            app.overlay.selecting = app.overlay.selection_rect.w > 0.0f &&
+                                    app.overlay.selection_rect.h > 0.0f;
+        }
     }
 
     if (released) {
@@ -871,8 +994,69 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
             apply_edit_flags(app, editor.end_clip_drag());
         }
         finish_rubber_band(app);
+        finish_loop_drag(app);
         app.ruler_scrubbing = false;
     }
+}
+
+void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
+    App *app = app_from_window(window);
+    if (!app || !app->editor || app->ui.any_popup_open()) return;
+
+    int window_width = 0;
+    int window_height = 0;
+    glfwGetWindowSize(window, &window_width, &window_height);
+    double mouse_x = 0.0;
+    double mouse_y = 0.0;
+    glfwGetCursorPos(window, &mouse_x, &mouse_y);
+    const float sx = window_width > 0
+        ? static_cast<float>(app->fb_width) / static_cast<float>(window_width)
+        : 1.0f;
+    const float sy = window_height > 0
+        ? static_cast<float>(app->fb_height) / static_cast<float>(window_height)
+        : 1.0f;
+    const float fx = static_cast<float>(mouse_x) * sx;
+    const float fy = static_cast<float>(mouse_y) * sy;
+    const Rect &a = app->layout.arrange;
+    const bool over_time_surface =
+        point_in(a, fx, fy) || point_in(app->layout.ruler, fx, fy) ||
+        point_in(app->layout.track_headers, fx, fy);
+    if (!over_time_surface) return;
+
+    Arrangement &arr = app->arrangement;
+    const bool zoom =
+        glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
+        glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
+    if (zoom && yoffset != 0.0) {
+        const float local_x = clampf(fx - a.x, 0.0f, a.w);
+        const double anchor_beat =
+            arr.scroll_beats() + static_cast<double>(local_x / arr.pixels_per_beat());
+        const float factor = yoffset > 0.0 ? 1.15f : 1.0f / 1.15f;
+        arr.set_pixels_per_beat(arr.pixels_per_beat() * factor);
+        const double new_scroll =
+            anchor_beat - static_cast<double>(local_x / arr.pixels_per_beat());
+        arr.set_scroll_beats(static_cast<float>(new_scroll));
+    } else if (xoffset != 0.0 ||
+               ((glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                 glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS) &&
+                yoffset != 0.0)) {
+        const float units = xoffset != 0.0 ? static_cast<float>(xoffset)
+                                           : static_cast<float>(yoffset);
+        const float pan = units * 40.0f / arr.pixels_per_beat();
+        arr.set_scroll_beats(arr.scroll_beats() + pan);
+    } else if (yoffset != 0.0 &&
+               (point_in(a, fx, fy) ||
+                point_in(app->layout.track_headers, fx, fy))) {
+        arr.set_vertical_scroll(
+            arr.vertical_scroll() -
+                static_cast<float>(yoffset) * arr.track_height() * 0.5f,
+            a.h);
+    } else {
+        return;
+    }
+
+    arr.clamp_scroll(static_cast<int>(a.w), a.h);
+    app->static_dirty = true;
 }
 
 } // namespace
@@ -935,6 +1119,7 @@ int main(int argc, char **argv) {
     glfwSetWindowUserPointer(window, &app);
     glfwSetKeyCallback(window, key_callback);
     glfwSetCharCallback(window, char_callback);
+    glfwSetScrollCallback(window, scroll_callback);
 
     std::string asset_error;
     if (!app.renderer.init_fonts(&asset_error)) {

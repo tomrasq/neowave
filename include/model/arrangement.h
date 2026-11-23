@@ -64,9 +64,17 @@ public:
     void set_scroll_beats(float value);
     float visible_beats(int view_width) const;
     float max_scroll_beats(int view_width) const;
+    float vertical_scroll() const { return vertical_scroll_; }
+    void set_vertical_scroll(float value, float view_height);
+    float max_vertical_scroll(float view_height) const;
+    void clamp_scroll(int view_width, float view_height);
 
     bool grid_visible() const { return grid_visible_; }
     void set_grid_visible(bool value) { grid_visible_ = value; }
+
+    bool loop_enabled() const { return loop_enabled_; }
+    float loop_start_beat() const { return loop_start_beat_; }
+    float loop_end_beat() const { return loop_end_beat_; }
 
     int view_mode() const { return view_mode_; }
     void set_view_mode(int value) { view_mode_ = value; }
@@ -81,6 +89,10 @@ private:
     float total_beats_ = 64.0f;
     float pixels_per_beat_ = 100.0f;
     float scroll_beats_ = 0.0f;
+    float vertical_scroll_ = 0.0f;
+    bool loop_enabled_ = false;
+    float loop_start_beat_ = 0.0f;
+    float loop_end_beat_ = 0.0f;
     bool grid_visible_ = true;
     int view_mode_ = 0;
 };
