@@ -10,6 +10,8 @@ namespace {
 
 const Color kNeedle       = rgba(1.000f, 0.400f, 0.320f);
 const Color kNeedleGlow   = rgba(1.000f, 0.400f, 0.320f, 0.18f);
+const Color kSelection    = rgba(0.250f, 0.560f, 0.950f);
+const Color kSelectionBg  = rgba(0.250f, 0.560f, 0.950f, 0.16f);
 const Color kText         = rgba(0.900f, 0.920f, 0.960f);
 const Color kTextDim      = rgba(0.560f, 0.600f, 0.670f);
 const Color kMeterTrack   = rgba(0.030f, 0.040f, 0.060f);
@@ -52,7 +54,7 @@ void draw_needle(Renderer &renderer, const Layout &layout,
     const float ppb = arrangement.pixels_per_beat();
     if (ppb <= 0.0f) return;
 
-    const float beat = static_cast<float>(loop_time) * 2.0f;
+    const float beat = static_cast<float>(arrangement.beat_from_time(loop_time));
     const float x = a.x + (beat - arrangement.scroll_beats()) * ppb;
     if (x < a.x || x > a.x + a.w) return;
 
@@ -61,6 +63,16 @@ void draw_needle(Renderer &renderer, const Layout &layout,
 
     renderer.line(x - 5.0f, a.y + 1.0f, x, a.y + 9.0f, 2.0f, kNeedle);
     renderer.line(x, a.y + 9.0f, x + 5.0f, a.y + 1.0f, 2.0f, kNeedle);
+}
+
+void draw_selection(Renderer &renderer, const OverlayState &state) {
+    if (!state.selecting) return;
+    const Rect r = state.selection_rect;
+    renderer.rectf(r, kSelectionBg);
+    renderer.rectf(rect(r.x, r.y, r.w, 1.0f), kSelection);
+    renderer.rectf(rect(r.x, r.y + r.h - 1.0f, r.w, 1.0f), kSelection);
+    renderer.rectf(rect(r.x, r.y, 1.0f, r.h), kSelection);
+    renderer.rectf(rect(r.x + r.w - 1.0f, r.y, 1.0f, r.h), kSelection);
 }
 
 void draw_clock(Renderer &renderer, const Layout &layout,
@@ -97,6 +109,7 @@ void draw_overlay(Renderer &renderer, const Layout &layout,
     state.peak_l = std::max(0.0f, state.peak_l);
     state.peak_r = std::max(0.0f, state.peak_r);
 
+    draw_selection(renderer, state);
     draw_needle(renderer, layout, arrangement, loop_time);
     draw_clock(renderer, layout, loop_time, playing);
 

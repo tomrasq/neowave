@@ -21,6 +21,7 @@ TARGET := neowave-poc
 DUMP_TARGET := project-dump
 TEST_TARGET := phase1-tests
 PHASE2_TEST_TARGET := phase2-tests
+PHASE3_TEST_TARGET := phase3-tests
 
 COMMON_CPP_SOURCES := \
 	src/core/json.cpp \
@@ -33,6 +34,9 @@ ENGINE_C_SOURCES := \
 
 ENGINE_CPP_SOURCES := \
 	src/audio/project_bridge.cpp
+
+EDITOR_SOURCES := \
+	src/editor/editor.cpp
 
 APP_CPP_SOURCES := \
 	src/main.cpp \
@@ -47,7 +51,7 @@ C_SOURCES := \
 	src/audio/engine.c
 
 APP_OBJECTS := $(APP_CPP_SOURCES:.cpp=.o) $(C_SOURCES:.c=.o) \
-	src/audio/project_bridge.o
+	src/audio/project_bridge.o $(EDITOR_SOURCES:.cpp=.o)
 COMMON_OBJECTS := $(COMMON_CPP_SOURCES:.cpp=.o)
 OBJECTS := $(APP_OBJECTS) $(COMMON_OBJECTS)
 DUMP_OBJECTS := tools/project_dump.o $(COMMON_OBJECTS)
@@ -55,10 +59,20 @@ TEST_OBJECTS := tests/phase1_tests.o $(COMMON_OBJECTS)
 PHASE2_TEST_OBJECTS := tests/phase2_tests.o \
 	$(ENGINE_C_SOURCES:.c=.o) $(ENGINE_CPP_SOURCES:.cpp=.o) \
 	$(COMMON_OBJECTS)
+PHASE3_TEST_OBJECTS := tests/phase3_tests.o $(EDITOR_SOURCES:.cpp=.o) \
+	$(COMMON_OBJECTS)
+
+ALL_OBJECTS := $(OBJECTS) tools/project_dump.o tests/phase1_tests.o \
+	tests/phase2_tests.o tests/phase3_tests.o
+DEPS := $(ALL_OBJECTS:.o=.d)
+DEPFLAGS := -MMD -MP
 
 .PHONY: all clean run test
+.DEFAULT_GOAL := all
 
-all: $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET)
+-include $(DEPS)
+
+all: $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET)
 
 $(TARGET): $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) $(JACK_LIBS)
@@ -72,21 +86,27 @@ $(TEST_TARGET): $(TEST_OBJECTS)
 $(PHASE2_TEST_TARGET): $(PHASE2_TEST_OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $(PHASE2_TEST_OBJECTS) $(JACK_LIBS)
 
+$(PHASE3_TEST_TARGET): $(PHASE3_TEST_OBJECTS)
+	$(CXX) $(LDFLAGS) -o $@ $(PHASE3_TEST_OBJECTS)
+
 %.o: %.cpp
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 %.o: %.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 run: $(TARGET)
 	./$(TARGET)
 
-test: $(TEST_TARGET) $(PHASE2_TEST_TARGET)
+test: $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET)
 	./$(TEST_TARGET)
 	./$(PHASE2_TEST_TARGET)
+	./$(PHASE3_TEST_TARGET)
 
 clean:
 	rm -f $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) \
-		$(OBJECTS) $(COMMON_OBJECTS) $(ENGINE_C_SOURCES:.c=.o) \
-		$(ENGINE_CPP_SOURCES:.cpp=.o) tools/project_dump.o \
-		tests/phase1_tests.o tests/phase2_tests.o
+		$(PHASE3_TEST_TARGET) $(OBJECTS) $(COMMON_OBJECTS) \
+		$(ENGINE_C_SOURCES:.c=.o) $(ENGINE_CPP_SOURCES:.cpp=.o) \
+		$(EDITOR_SOURCES:.cpp=.o) tools/project_dump.o \
+		tests/phase1_tests.o tests/phase2_tests.o tests/phase3_tests.o \
+		$(DEPS)
