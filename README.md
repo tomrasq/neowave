@@ -12,6 +12,8 @@ application:
 - custom batched 2D renderer with a tiny built-in bitmap font
 - static arrangement layer cached in an FBO
 - live needle, meters, and clock drawn every frame at display rate
+- resizable main window with a 1680x940 default and a 640x360 minimum
+- typed C++ project model with stable IDs and old-project JSON/WAV compatibility
 
 ## What this PoC demonstrates
 
@@ -37,7 +39,27 @@ available in this environment.
 ```sh
 make
 ./neowave-poc
+make test
+./project-dump /path/to/project.nw
 ```
+
+The main window opens at the old 1680x940 size, but it can now be resized down
+to 640x360. The cached static layer is rebuilt on resize.
+
+## Compatibility phase
+
+Phase 1 adds a typed, UI-owned project model and headless compatibility tools.
+It reads old v1/v2 `project.json` files, MIDI notes, clip WAVs, FX port values,
+loop settings, master settings, and `%20` atom paths. Saving writes the old v2
+format with newly timestamped clip WAV names.
+
+The audio-real-time boundary is described in `include/audio/protocol.h`: the UI
+owns the model, audio receives immutable snapshots and small value-type
+commands, and neither side uses locks or allocates in the audio callback.
+
+`make test` loads the three frozen reference projects, checks normalized
+values, and verifies a save/reload round trip. Set `NW_OLD_PROJECTS` to point
+the tests at a different copy of the reference projects.
 
 ## Controls
 
@@ -56,15 +78,23 @@ redrawing the static layer every frame. The rest of the PoC still works.
 
 ```text
 include/audio/engine.h     C audio-state API
+include/audio/protocol.h   UI/audio command and snapshot protocol
 src/audio/engine.c         atomics-based simulated clock and meters
+include/core/json.h        small C++ JSON parser/writer
+src/core/json.cpp          JSON parser/writer implementation
 include/render/            renderer and FBO cache headers
 src/render/                batched GL_QUADS renderer and bitmap font
 include/ui/                retained UI, layout, and overlay headers
 src/ui/                    UI widgets, layout, and dynamic overlay
-include/model/             arrangement model
-src/model/                 static arrangement scene renderer
+include/model/             typed project model and arrangement model
+src/model/                 model helpers and static arrangement scene
+include/io/                WAV and old-project I/O headers
+src/io/                    WAV reader/writer and project JSON loader/saver
+tools/project_dump.cpp     deterministic headless project dump
+tests/phase1_tests.cpp     compatibility and round-trip checks
 src/main.cpp               GLFW loop and composition
 ```
 
-This is deliberately not the complete Neowave application. It is a testbed for
-the rendering and UI architecture only.
+This is deliberately not the complete Neowave application yet. Phase 1 focuses
+on compatibility and model structure; the full editor features and modernized
+UX come in later phases.
