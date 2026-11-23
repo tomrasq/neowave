@@ -28,6 +28,7 @@ struct Layout {
 };
 
 Layout compute_layout(int width, int height);
+Rect clamp_rect(const Rect &r, const Rect &bounds);
 
 } // namespace nw
 

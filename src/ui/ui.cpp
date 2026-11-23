@@ -11,11 +11,21 @@ namespace {
 
 constexpr float kListRowHeight = 22.0f;
 
-void border(Renderer &renderer, const Rect &r, Color c, float t = 1.0f) {
-    renderer.rectf(rect(r.x, r.y, r.w, t), c);
-    renderer.rectf(rect(r.x, r.y + r.h - t, r.w, t), c);
-    renderer.rectf(rect(r.x, r.y, t, r.h), c);
-    renderer.rectf(rect(r.x + r.w - t, r.y, t, r.h), c);
+/* Original Neowave controls have no border: draw_frame() paints a single
+ * translucent line along the bottom edge before the control fill. */
+void bottom_shadow(Renderer &renderer, const Rect &r, Color c) {
+    renderer.rectf(rect(r.x, r.y + r.h - 1.0f, r.w, 1.0f), c);
+}
+
+void soft_shadow(Renderer &renderer, const Rect &r) {
+    for (int i = 0; i < 5; ++i) {
+        const float alpha = static_cast<float>(2 + (6 - i) * 3) / 255.0f;
+        renderer.rectf(rect(r.x - static_cast<float>(i),
+                            r.y + 1.0f + static_cast<float>(i),
+                            r.w + static_cast<float>(i * 2), 1.0f),
+                       rgba(30.0f / 255.0f, 33.0f / 255.0f,
+                            44.0f / 255.0f, alpha));
+    }
 }
 
 int layer_rank(UiLayer layer) {
@@ -755,8 +765,8 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     const Rect &r = widget.rect;
     if (r.w <= 0.0f || r.h <= 0.0f) return;
 
-    const Color focus_border =
-        widget.focused ? kThemeAccentBlue : kThemeBgBorder;
+    const Color focus_shadow =
+        widget.focused ? kThemeAccentBlue : kThemeShadow;
 
     switch (widget.kind) {
     case WidgetKind::Button:
@@ -765,7 +775,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         if (widget.pressed) bg = kThemeButtonActive;
         else if (widget.hover) bg = kThemeBgLight;
         renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        border(renderer, r, focus_border);
+        bottom_shadow(renderer, r, focus_shadow);
         draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
         if (widget.kind == WidgetKind::Menu && r.w > 26.0f) {
             renderer.rectf(rect(r.x + r.w - 14.0f, r.y + r.h * 0.5f - 2.0f,
@@ -780,7 +790,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         else if (widget.hover) bg = kThemeBgLight;
         if (widget.value_bool) bg = widget.active_color;
         renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        border(renderer, r, focus_border);
+        bottom_shadow(renderer, r, focus_shadow);
         const float size = static_cast<float>(widget.icon_size);
         renderer.icon(widget.icon,
                       rect(r.x + (r.w - size) * 0.5f,
@@ -795,7 +805,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         else if (widget.pressed) bg = kThemeButtonActive;
         else if (widget.hover) bg = kThemeBgLight;
         renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        border(renderer, r, focus_border);
+        bottom_shadow(renderer, r, focus_shadow);
         draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
         break;
     }
@@ -805,12 +815,12 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         if (widget.pressed) bg = kThemeButtonActive;
         else if (widget.hover) bg = kThemeBgLight;
         renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        border(renderer, r, focus_border);
+        bottom_shadow(renderer, r, focus_shadow);
 
         const Rect box = rect(r.x + 7.0f, r.y + (r.h - 12.0f) * 0.5f,
                               12.0f, 12.0f);
         renderer.rectf_rounded(box, kThemeBgMedium, 1);
-        border(renderer, box, kThemeBgBorder);
+        bottom_shadow(renderer, box, kThemeShadow);
         const bool selected =
             widget.group >= 0 &&
             static_cast<std::size_t>(widget.group) < groups_.size() &&
@@ -837,7 +847,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
 
         if (widget.compact) {
             renderer.rectf_rounded(r, kThemeButton, 1);
-            border(renderer, r, focus_border);
+            bottom_shadow(renderer, r, focus_shadow);
             const float text_y = r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f;
             const float label_w = renderer.text_width(widget.label.c_str(), FontId::Small);
             const float value_w = renderer.text_width(value_buf, FontId::Mono);
@@ -861,7 +871,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         }
 
         renderer.rectf_rounded(r, kThemeButton, kUiCornerRadius);
-        border(renderer, r, focus_border);
+        bottom_shadow(renderer, r, focus_shadow);
         renderer.text(r.x + 8.0f, r.y + 5.0f, widget.label.c_str(),
                       kThemeTextDim, FontId::Small);
         const float vw = renderer.text_width(value_buf, FontId::Mono);
@@ -871,7 +881,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         const Rect track = rect(r.x + 8.0f, r.y + r.h - 13.0f,
                                 std::max(1.0f, r.w - 16.0f), 7.0f);
         renderer.rectf_rounded(track, kThemeBgMedium, 1);
-        border(renderer, track, kThemeBgBorder);
+        bottom_shadow(renderer, track, kThemeShadow);
         renderer.rectf(rect(track.x + 1.0f, track.y + 1.0f,
                             std::max(0.0f, (track.w - 2.0f) * t), track.h - 2.0f),
                        kThemeSliderFill);
@@ -883,7 +893,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     case WidgetKind::TextField: {
         renderer.rectf_rounded(r, widget.focused ? kThemeButtonLight : kThemeButton,
                                kUiCornerRadius);
-        border(renderer, r, focus_border);
+        bottom_shadow(renderer, r, focus_shadow);
         renderer.text(r.x + 6.0f, r.y + (r.h - renderer.text_height()) * 0.5f,
                       widget.text.c_str(), kThemeText, FontId::Mono);
         if (widget.focused) {
@@ -898,7 +908,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
 
     case WidgetKind::List: {
         renderer.rectf_rounded(r, kThemeDropdownBg, kUiCornerRadius);
-        border(renderer, r, kThemeBgBorder);
+        bottom_shadow(renderer, r, kThemeShadow);
         const float row_h = kListRowHeight;
         for (std::size_t i = 0; i < widget.items.size(); ++i) {
             const float y = r.y + static_cast<float>(i) * row_h;
@@ -949,10 +959,8 @@ void UI::draw(Renderer &renderer) const {
 
     for (const Popup &popup : popups_) {
         if (popup.rect.w <= 0.0f || popup.rect.h <= 0.0f) continue;
-        renderer.rectf(rect(popup.rect.x + 3.0f, popup.rect.y + 3.0f,
-                            popup.rect.w, popup.rect.h), kThemeShadow);
+        soft_shadow(renderer, popup.rect);
         renderer.rectf_rounded(popup.rect, kThemeDropdownBg, 2);
-        border(renderer, popup.rect, kThemeBgBorder);
     }
 
     std::vector<std::size_t> order;

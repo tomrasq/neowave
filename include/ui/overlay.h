@@ -6,6 +6,8 @@
 
 namespace nw {
 
+Rect transport_clock_rect(const Renderer &renderer, const Layout &layout);
+
 struct OverlayState {
     float meter_l = 0.0f;
     float meter_r = 0.0f;

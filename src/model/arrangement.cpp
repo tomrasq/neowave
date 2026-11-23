@@ -75,6 +75,28 @@ void draw_ruler(Renderer &renderer, const Arrangement &arrangement,
                   layout.ruler.h * 0.3f, kThemeGridBeat);
         }
     }
+
+    if (arrangement.loop_enabled() &&
+        arrangement.loop_end_beat() > arrangement.loop_start_beat()) {
+        float left = layout.ruler.x +
+                     (arrangement.loop_start_beat() - arrangement.scroll_beats()) * ppb;
+        float right = layout.ruler.x +
+                      (arrangement.loop_end_beat() - arrangement.scroll_beats()) * ppb;
+        left = std::max(layout.ruler.x, left);
+        right = std::min(layout.ruler.x + layout.ruler.w, right);
+        if (right > left) {
+            fill(renderer, rect(left, layout.ruler.y, right - left,
+                                layout.ruler.h), kThemeLoopShade);
+            if (left > layout.ruler.x) {
+                vline(renderer, left - 1.0f, layout.ruler.y, layout.ruler.h,
+                      kThemeAccentBlue, 3.0f);
+            }
+            if (right < layout.ruler.x + layout.ruler.w) {
+                vline(renderer, right - 1.0f, layout.ruler.y, layout.ruler.h,
+                      kThemeAccentBlue, 3.0f);
+            }
+        }
+    }
 }
 
 void draw_grid(Renderer &renderer, const Arrangement &arrangement,
@@ -103,13 +125,19 @@ void draw_grid(Renderer &renderer, const Arrangement &arrangement,
     }
 
     const float step = arrangement.track_height();
-    const int rows = static_cast<int>(std::ceil(a.h / step)) + 1;
+    const float scroll_y = arrangement.vertical_scroll();
+    const int rows = arrangement.track_count();
     for (int i = 0; i < rows; ++i) {
-        const float y = a.y + static_cast<float>(i) * step;
-        if (y > a.y + a.h) break;
-        const float h = std::min(kTrackHeight, a.y + a.h - y);
-        fill(renderer, rect(a.x, y, a.w, h), kThemeLane);
-        hline(renderer, a.x, y + kTrackHeight, a.w, kThemeBgBorder);
+        const float top = a.y + static_cast<float>(i) * step - scroll_y;
+        const float bottom = top + step;
+        if (bottom <= a.y || top >= a.y + a.h) continue;
+        const float visible_top = std::max(top, a.y);
+        const float visible_bottom = std::min(bottom, a.y + a.h);
+        fill(renderer, rect(a.x, visible_top, a.w,
+                            visible_bottom - visible_top), kThemeLane);
+        if (bottom <= a.y + a.h) {
+            hline(renderer, a.x, bottom - 1.0f, a.w, kThemeBgBorder);
+        }
     }
 }
 
@@ -198,7 +226,8 @@ void draw_clips(Renderer &renderer, const Arrangement &arrangement,
 
         const float x = a.x + (clip.start_beat - arrangement.scroll_beats()) * ppb;
         const float w = clip.length_beats * ppb;
-        const float y = a.y + static_cast<float>(clip.track) * step + 4.0f;
+        const float y = a.y + static_cast<float>(clip.track) * step -
+                        arrangement.vertical_scroll() + 4.0f;
         const float h = kTrackHeight - 8.0f;
         if (x + w < a.x || x > a.x + a.w || y + h < a.y || y > a.y + a.h) continue;
 
@@ -216,9 +245,10 @@ void draw_track_headers(Renderer &renderer, const Arrangement &arrangement,
     vline(renderer, t.x + t.w - 1.0f, t.y, t.h, kThemeBgBorder);
 
     const float step = arrangement.track_height();
+    const float scroll_y = arrangement.vertical_scroll();
     for (int i = 0; i < arrangement.track_count(); ++i) {
-        const float y = t.y + static_cast<float>(i) * step;
-        if (y > t.y + t.h) break;
+        const float y = t.y + static_cast<float>(i) * step - scroll_y;
+        if (y + step <= t.y || y >= t.y + t.h) continue;
 
         std::string name = arrangement.track(i).name;
         if (name.size() > 14) name.resize(14);
@@ -334,6 +364,10 @@ void Arrangement::sync_from_project(const ProjectModel &project,
         }
     }
 
+    loop_enabled_ = project.loop.enabled && project.loop.valid();
+    loop_start_beat_ = static_cast<float>(beat_from_time(project.loop.left));
+    loop_end_beat_ = static_cast<float>(beat_from_time(project.loop.right));
+
     total_beats_ = std::ceil(max_end_beat + 8.0f);
     if (scroll_beats_ > total_beats_ - 4.0f) {
         scroll_beats_ = std::max(0.0f, total_beats_ - 4.0f);
@@ -357,6 +391,21 @@ void Arrangement::set_scroll_beats(float value) {
     scroll_beats_ = std::max(0.0f, std::min(total_beats() - 4.0f, value));
 }
 
+void Arrangement::set_vertical_scroll(float value, float view_height) {
+    vertical_scroll_ =
+        std::max(0.0f, std::min(max_vertical_scroll(view_height), value));
+}
+
+float Arrangement::max_vertical_scroll(float view_height) const {
+    return std::max(0.0f, static_cast<float>(track_count()) * track_height() -
+                              view_height);
+}
+
+void Arrangement::clamp_scroll(int view_width, float view_height) {
+    set_scroll_beats(std::min(scroll_beats_, max_scroll_beats(view_width)));
+    set_vertical_scroll(vertical_scroll_, view_height);
+}
+
 void draw_static_scene(Renderer &renderer, const Arrangement &arrangement,
                        const Layout &layout) {
     fill(renderer, rect(0.0f, 0.0f,
@@ -374,9 +423,16 @@ void draw_static_scene(Renderer &renderer, const Arrangement &arrangement,
     }
 
     draw_ruler(renderer, arrangement, layout);
+
+    renderer.scissor(layout.arrange);
     draw_grid(renderer, arrangement, layout);
     draw_clips(renderer, arrangement, layout);
+    renderer.clear_scissor();
+
+    renderer.scissor(layout.track_headers);
     draw_track_headers(renderer, arrangement, layout);
+    renderer.clear_scissor();
+
     draw_master_strip(renderer, layout);
 }
 

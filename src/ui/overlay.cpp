@@ -95,28 +95,27 @@ void draw_clock(Renderer &renderer, const Rect &box, double loop_time,
 
     const char *reference = "00:00.000";
     const FontId font = FontId::Large;
+    float slots[16] = {};
     float total_width = 0.0f;
-    for (const char *p = clock_buf; *p; ++p) {
-        total_width += char_width(renderer, *p, font);
+    for (int i = 0; clock_buf[i] && i < 16; ++i) {
+        slots[i] = reference[i]
+            ? char_width(renderer, reference[i], font)
+            : char_width(renderer, clock_buf[i], font);
+        total_width += slots[i];
     }
-
-    float ref_width = 0.0f;
-    for (const char *p = reference; *p; ++p) {
-        ref_width += char_width(renderer, *p, font);
-    }
-    total_width = std::max(total_width, ref_width);
 
     renderer.rectf_rounded(box, kThemeBgDark, 1);
-    renderer.rectf(rect(box.x, box.y, box.w, 1.0f), kThemeBgBorder);
     renderer.rectf(rect(box.x, box.y + box.h - 1.0f, box.w, 1.0f),
-                   kThemeBgBorder);
+                   kThemeShadow);
 
     const float text_y = box.y + std::max(4.0f, (box.h - 28.0f) * 0.5f);
     float x = box.x + std::max(4.0f, (box.w - total_width) * 0.5f);
-    for (const char *p = clock_buf; *p; ++p) {
-        const char text[2] = {*p, '\0'};
-        renderer.text(x, text_y, text, kThemeTextLight, font);
-        x += char_width(renderer, *p, font);
+    for (int i = 0; clock_buf[i] && i < 16; ++i) {
+        const char text[2] = {clock_buf[i], '\0'};
+        const float glyph_w = char_width(renderer, clock_buf[i], font);
+        renderer.text(x + std::max(0.0f, (slots[i] - glyph_w) * 0.5f),
+                      text_y, text, kThemeAccentLight, font);
+        x += slots[i];
     }
 
     if (box.w > 190.0f) {
@@ -151,6 +150,14 @@ void draw_master_meters(Renderer &renderer, const Layout &layout,
 
 } // namespace
 
+Rect transport_clock_rect(const Renderer &renderer, const Layout &layout) {
+    const float text_w = renderer.text_width("00:00.000", FontId::Large);
+    const float w = std::max(168.0f, text_w + 32.0f);
+    const float h = 40.0f;
+    return rect((layout.toolbar.w - w) * 0.5f,
+                (layout.toolbar.h - h) * 0.5f, w, h);
+}
+
 void draw_overlay(Renderer &renderer, const Layout &layout,
                   const Arrangement &arrangement, OverlayState &state,
                   double loop_time, float meter_l, float meter_r,
@@ -167,11 +174,13 @@ void draw_overlay(Renderer &renderer, const Layout &layout,
     state.peak_l = std::max(0.0f, state.peak_l);
     state.peak_r = std::max(0.0f, state.peak_r);
 
-    const Rect clock = rect(14.0f, 8.0f,
-                            std::min(210.0f, layout.toolbar.w * 0.34f),
-                            layout.toolbar.h - 16.0f);
-    draw_clock(renderer, clock, loop_time, playing);
+    draw_clock(renderer, transport_clock_rect(renderer, layout),
+               loop_time, playing);
+
+    renderer.scissor(layout.arrange);
     draw_selection(renderer, state);
+    renderer.clear_scissor();
+
     draw_needle(renderer, layout, arrangement, loop_time);
     draw_master_meters(renderer, layout, state);
 
