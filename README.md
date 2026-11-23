@@ -14,6 +14,7 @@ application:
 - live needle, meters, and clock drawn every frame at display rate
 - resizable main window with a 1680x940 default and a 640x360 minimum
 - typed C++ project model with stable IDs and old-project JSON/WAV compatibility
+- real-time C playback core with immutable snapshots and lock-free commands
 
 ## What this PoC demonstrates
 
@@ -39,6 +40,7 @@ available in this environment.
 ```sh
 make
 ./neowave-poc
+./neowave-poc /path/to/project.nw
 make test
 ./project-dump /path/to/project.nw
 ```
@@ -61,6 +63,37 @@ commands, and neither side uses locks or allocates in the audio callback.
 values, and verifies a save/reload round trip. Set `NW_OLD_PROJECTS` to point
 the tests at a different copy of the reference projects.
 
+## Real-time playback phase
+
+Phase 2 adds a C audio core that renders from immutable `NwRtProject`
+snapshots. The UI keeps the typed model, builds a snapshot, publishes it, and
+reclaims retired snapshots only after the audio thread has rendered a later
+generation. Transport, track mix, master volume, tempo, and time signature
+changes travel through a bounded SPSC command ring. The audio callback does not
+allocate, lock, or touch C++ objects.
+
+`nw_audio_create()` prefers JACK and falls back to a manual render backend when
+no server is available. With JACK, two output ports are registered and the
+process callback renders directly. Without JACK, `nw_audio_update(dt)` drives
+the same renderer from the UI loop. `nw_audio_create_offline()` always uses the
+manual backend and is used by the deterministic tests.
+
+The core supports sample-accurate transport and loop wrap, audio clip fades,
+mono/stereo playback, pan, mute/solo, master gain, and MIDI note event
+generation with held-note counts and panic on transport reset. Meters and
+transport state are published back to the UI through a seqlock-protected
+`NwAudioSnapshot`. Recording, live inputs, LV2/FX, clip editing, history, and
+offline bounce are intentionally not part of this phase.
+
+When `./neowave-poc` is started without a path, it publishes a small generated
+sine-wave demo project so playback and meters can be exercised immediately.
+Passing an old project path loads it through the Phase 1 compatibility loader
+and publishes that project instead.
+
+`phase2-tests` covers transport advance/reset, snapshots, audio clip mixing,
+fades, mute, loop repeat, MIDI timing, and publishing a loaded reference
+project. It is included in `make test`.
+
 ## Controls
 
 - `Space` — play/pause
@@ -77,9 +110,12 @@ redrawing the static layer every frame. The rest of the PoC still works.
 ## Layout
 
 ```text
-include/audio/engine.h     C audio-state API
+include/audio/engine.h     C real-time engine API
 include/audio/protocol.h   UI/audio command and snapshot protocol
-src/audio/engine.c         atomics-based simulated clock and meters
+include/audio/rt_snapshot.h immutable C POD render snapshot
+include/audio/project_bridge.h UI-owned snapshot publisher
+src/audio/engine.c         transport, mixing, MIDI, JACK/manual backends
+src/audio/project_bridge.cpp builds and retires render snapshots
 include/core/json.h        small C++ JSON parser/writer
 src/core/json.cpp          JSON parser/writer implementation
 include/render/            renderer and FBO cache headers
@@ -92,9 +128,10 @@ include/io/                WAV and old-project I/O headers
 src/io/                    WAV reader/writer and project JSON loader/saver
 tools/project_dump.cpp     deterministic headless project dump
 tests/phase1_tests.cpp     compatibility and round-trip checks
+tests/phase2_tests.cpp     real-time core checks
 src/main.cpp               GLFW loop and composition
 ```
 
 This is deliberately not the complete Neowave application yet. Phase 1 focuses
-on compatibility and model structure; the full editor features and modernized
-UX come in later phases.
+on compatibility and model structure, and Phase 2 focuses on the real-time
+playback core. The full editor features and modernized UX come in later phases.

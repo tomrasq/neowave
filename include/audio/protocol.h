@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define NW_AUDIO_MIDI_PPQ 960
+
 #ifdef __cplusplus
 extern "C" {
 #endif
