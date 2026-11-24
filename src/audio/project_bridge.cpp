@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 
 namespace nw {
@@ -55,14 +56,19 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
     std::size_t clip_count = 0;
     std::size_t note_count = 0;
     std::size_t pcm_count = 0;
+    /* Instances sharing a pool source also share one PCM block in the realtime
+     * snapshot; only voices' placement data is duplicated. */
+    std::unordered_map<StableId, std::size_t> pcm_offsets;
     for (const TrackModel &track : project.tracks) {
         clip_count += track.clips.size();
         for (const ClipModel &clip : track.clips) {
             note_count += clip.notes.size();
-            if (clip.kind == ClipKind::Audio) {
-                pcm_count += clip.audio_left.size();
-                if (clip.stereo) pcm_count += clip.audio_right.size();
-            }
+            if (clip.kind != ClipKind::Audio) continue;
+            const ClipSource *source = project.find_source_by_id(clip.source_id);
+            if (!source || !source->has_audio_data()) continue;
+            if (!pcm_offsets.emplace(clip.source_id, pcm_count).second) continue;
+            pcm_count += source->audio_left.size();
+            if (source->stereo) pcm_count += source->audio_right.size();
         }
     }
 
@@ -168,7 +174,12 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
             rt_clip.start_sample = clip.start_samples(rate_i);
             rt_clip.offset_samples = seconds_to_samples(clip.offset, rate_i);
             rt_clip.active_length = clip.active_length;
-            rt_clip.frame_count = static_cast<uint32_t>(clip.frame_count());
+            const ClipSource *source = clip.kind == ClipKind::Audio
+                                           ? project.find_source_by_id(clip.source_id)
+                                           : nullptr;
+            rt_clip.frame_count = source
+                                      ? static_cast<uint32_t>(source->frame_count())
+                                      : 0U;
 
             if (clip.kind == ClipKind::Midi) {
                 /* MIDI clip length is a time span, so derive its sample length
@@ -188,18 +199,25 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
                 rt_clip.midi.notes = owner->notes.data() + note_base;
                 rt_clip.midi.note_count =
                     static_cast<uint32_t>(clip.notes.size());
-            } else if (clip.has_audio_data()) {
-                const std::size_t pcm_base = owner->pcm.size();
-                owner->pcm.insert(owner->pcm.end(), clip.audio_left.begin(),
-                                  clip.audio_left.end());
-                rt_clip.left = owner->pcm.data() + pcm_base;
-
-                if (clip.stereo && !clip.audio_right.empty()) {
-                    const std::size_t right_base = owner->pcm.size();
-                    owner->pcm.insert(owner->pcm.end(),
-                                      clip.audio_right.begin(),
-                                      clip.audio_right.end());
-                    rt_clip.right = owner->pcm.data() + right_base;
+            } else if (source && source->has_audio_data()) {
+                const auto found = pcm_offsets.find(clip.source_id);
+                if (found != pcm_offsets.end()) {
+                    const std::size_t pcm_base = found->second;
+                    if (owner->pcm.size() == pcm_base) {
+                        owner->pcm.insert(owner->pcm.end(),
+                                          source->audio_left.begin(),
+                                          source->audio_left.end());
+                        if (source->stereo && !source->audio_right.empty()) {
+                            owner->pcm.insert(owner->pcm.end(),
+                                              source->audio_right.begin(),
+                                              source->audio_right.end());
+                        }
+                    }
+                    rt_clip.left = owner->pcm.data() + pcm_base;
+                    if (clip.stereo && !source->audio_right.empty()) {
+                        rt_clip.right = owner->pcm.data() + pcm_base +
+                                        source->audio_left.size();
+                    }
                 }
             }
 

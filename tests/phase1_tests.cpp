@@ -251,10 +251,14 @@ void test_funk_project() {
 
     if (project.tracks.empty() || project.tracks[0].clips.empty()) return;
     const ClipModel &clip = project.tracks[0].clips[0];
-    CHECK(!clip.wav_file.empty());
-    CHECK(clip.has_audio_data());
-    CHECK(clip.frame_count() > 0);
-    CHECK(clip.peaks.capacity() > 0);
+    const ClipSource *source = project.find_source_by_id(clip.source_id);
+    CHECK(source != nullptr);
+    if (source) {
+        CHECK(!source->wav_file.empty());
+        CHECK(source->has_audio_data());
+        CHECK(source->frame_count() > 0);
+        CHECK(source->peaks.capacity() > 0);
+    }
     CHECK(clip.active_length == seconds_to_samples(clip.duration, DEFAULT_SAMPLE_RATE));
     CHECK(project.tracks[0].fx_chain.size() == 2);
 }
@@ -377,11 +381,11 @@ void test_save_roundtrip(TempDir &temp) {
     const fs::path json_path = fs::path(folder + ".nw") / "project.json";
     JsonValue saved_json;
     CHECK(JsonValue::parse_file(json_path.string(), &saved_json, &error));
-    CHECK(saved_json.get_int("version") == 2);
+    CHECK(saved_json.get_int("version") == PROJECT_FORMAT_VERSION);
 
     ProjectModel reloaded;
     CHECK(load_project(folder, &reloaded, &error));
-    CHECK(reloaded.version == 2);
+    CHECK(reloaded.version == PROJECT_FORMAT_VERSION);
     CHECK(reloaded.tracks.size() == original.tracks.size());
 
     for (std::size_t t = 0; t < original.tracks.size() &&
@@ -402,12 +406,63 @@ void test_save_roundtrip(TempDir &temp) {
             CHECK_NEAR(a.offset, b.offset, 1e-6);
             CHECK_NEAR(a.duration, b.duration, 1e-6);
             CHECK(a.active_length == b.active_length);
-            CHECK(a.frame_count() == b.frame_count());
-            CHECK_NEAR(sample_sum(a.audio_left), sample_sum(b.audio_left), 1e-3);
-            CHECK(!b.wav_file.empty());
-            CHECK(fs::exists(fs::path(folder + ".nw") / b.wav_file));
+            const ClipSource *source_a = original.find_source_by_id(a.source_id);
+            const ClipSource *source_b = reloaded.find_source_by_id(b.source_id);
+            CHECK(source_a != nullptr);
+            CHECK(source_b != nullptr);
+            if (source_a && source_b) {
+                CHECK(source_a->frame_count() == source_b->frame_count());
+                CHECK_NEAR(sample_sum(source_a->audio_left),
+                           sample_sum(source_b->audio_left), 1e-3);
+                CHECK(!source_b->wav_file.empty());
+                CHECK(fs::exists(fs::path(folder + ".nw") / source_b->wav_file));
+            }
         }
     }
+}
+
+void test_save_removes_orphaned_recordings(TempDir &temp) {
+    const fs::path folder = temp.path / "cleanup.nw";
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+
+    const auto touch = [&folder](const std::string &name) {
+        std::ofstream file(folder / name, std::ios::binary | std::ios::trunc);
+        file << "stub";
+    };
+    touch("rec_100_t0_c0.wav"); /* legacy per-clip recording */
+    touch("rec_100_s7.wav");    /* source recording from an earlier save */
+    touch("my-notes.wav");      /* user-owned WAV must survive */
+
+    ProjectModel project;
+
+    ClipSource source;
+    source.wav_file = "old.wav";
+    source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source.audio_channels = 1;
+    source.audio_left.assign(4, 0.1f);
+    generate_peaks(source.audio_left, &source.peaks);
+
+    ClipModel clip;
+    clip.kind = ClipKind::Audio;
+    clip.duration = 4.0 / static_cast<double>(DEFAULT_SAMPLE_RATE);
+    clip.active_length = 4;
+    clip.source_id = project.add_clip_source(source)->id;
+
+    TrackModel track;
+    track.name = "Track";
+    track.clips.push_back(clip);
+    project.tracks.push_back(track);
+
+    SaveOptions options;
+    options.timestamp = 1234567890;
+    std::string error;
+    CHECK(save_project(project, folder.string(), options, &error));
+
+    CHECK(!fs::exists(folder / "rec_100_t0_c0.wav"));
+    CHECK(!fs::exists(folder / "rec_100_s7.wav"));
+    CHECK(fs::exists(folder / "my-notes.wav"));
+    CHECK(fs::exists(folder / "rec_1234567890_s0.wav"));
 }
 
 } // namespace
@@ -424,6 +479,7 @@ int main() {
     test_pcm24_decode_amplitude(temp);
     test_metronome_click_resample(temp);
     test_save_roundtrip(temp);
+    test_save_removes_orphaned_recordings(temp);
 
     CHECK(sizeof(NwAudioCommand) > 0);
     CHECK(sizeof(NwAudioSnapshot) > 0);

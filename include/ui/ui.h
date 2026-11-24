@@ -99,6 +99,8 @@ struct Widget {
     std::string label;
     std::string popup_id;
     Rect rect{};
+    /* Optional viewport clip used by scrolling panels (empty = unclipped). */
+    Rect clip_rect{};
     WidgetKind kind = WidgetKind::Button;
     UiLayer layer = UiLayer::Canvas;
     int order = 0;
@@ -154,7 +156,11 @@ struct Widget {
     /* FX faders can request logarithmic travel and integer steps. */
     bool logarithmic = false;
     float step_value = 0.0f;
+    /* Frame of the last value change; drives the transient slider tooltip. */
+    int value_tip_frame = -1000;
     int list_scroll = 0;
+    /* Eased view of list_scroll so wheel scrolling glides into place. */
+    float list_scroll_visual = 0.0f;
 
     std::function<void(Widget &)> on_change;
     /* Custom widgets opt out of hit testing and paint through this callback. */
@@ -164,6 +170,9 @@ struct Widget {
 class UI {
 public:
     void set_screen_rect(Rect r) { screen_rect_ = r; }
+    /* Applies to widgets declared from this point on; pass an empty rect to
+     * clear it. Lets scrolling sections clip their controls to their viewport. */
+    void set_widget_clip(Rect r) { current_clip_ = r; }
 
     void begin(const UiInput &input);
     void begin(float mouse_x, float mouse_y, bool mouse_down,
@@ -294,6 +303,7 @@ private:
     static bool contains(const Rect &r, float x, float y);
 
     void draw_widget(Renderer &renderer, const Widget &widget) const;
+    void draw_value_tip(Renderer &renderer, const Widget &widget) const;
     void draw_text_centered(Renderer &renderer, const Rect &r,
                             const char *text, Color color,
                             FontId font = FontId::Small) const;
@@ -307,8 +317,10 @@ private:
     std::string current_popup_;
     std::vector<std::pair<UiLayer, std::string>> layer_stack_;
     int order_counter_ = 0;
+    int frame_ = 0;
 
     Rect screen_rect_{0.0f, 0.0f, 0.0f, 0.0f};
+    Rect current_clip_{0.0f, 0.0f, 0.0f, 0.0f};
     float mouse_x_ = 0.0f;
     float mouse_y_ = 0.0f;
     bool mouse_down_ = false;

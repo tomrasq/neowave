@@ -74,14 +74,20 @@ void print_project(const ProjectModel &project) {
                               << " velocity=" << note.velocity << '\n';
                 }
             } else {
+                const ClipSource *source = project.find_source_by_id(clip.source_id);
                 double sum = 0.0;
-                for (const float sample : clip.audio_left) sum += sample;
-                std::cout << "      wav=" << std::filesystem::path(clip.wav_file).filename().string()
+                if (source) {
+                    for (const float sample : source->audio_left) sum += sample;
+                }
+                std::cout << "      source_id=" << clip.source_id
+                          << " wav=" << (source
+                              ? std::filesystem::path(source->wav_file).filename().string()
+                              : std::string("-"))
                           << " stereo=" << (clip.stereo ? 1 : 0)
-                          << " rate=" << clip.audio_sample_rate
-                          << " channels=" << clip.audio_channels
-                          << " frames=" << clip.frame_count()
-                          << " peaks=" << clip.peaks.capacity()
+                          << " rate=" << (source ? source->audio_sample_rate : 0)
+                          << " channels=" << (source ? source->audio_channels : 0)
+                          << " frames=" << (source ? source->frame_count() : 0)
+                          << " peaks=" << (source ? source->peaks.capacity() : 0)
                           << " audio_sum=" << fixed(sum) << '\n';
             }
         }

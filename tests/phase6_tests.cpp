@@ -176,6 +176,37 @@ void test_clamp_rect() {
     CHECK_NEAR(outside.h, 0.0f, 0.001f);
 }
 
+void test_smooth_scroll() {
+    ProjectModel project = make_test_project();
+    EditorSelection selection;
+    Arrangement arrangement;
+    arrangement.sync_from_project(project, selection, project.tempo);
+    arrangement.set_pixels_per_beat(50.0f);
+
+    const int view_width = 500;
+    const float view_height = 200.0f;
+    arrangement.set_scroll_beats(0.0f);
+    arrangement.set_vertical_scroll(0.0f, view_height);
+
+    /* Wheel input queues a target; the visible offset only moves on update. */
+    arrangement.add_scroll_beats_smooth(10.0f);
+    arrangement.add_vertical_scroll_smooth(100.0f, view_height);
+    CHECK_NEAR(arrangement.scroll_beats(), 0.0f, 0.001f);
+    CHECK_NEAR(arrangement.vertical_scroll(), 0.0f, 0.001f);
+
+    CHECK(arrangement.update_smooth_scroll(view_width, view_height));
+    CHECK(arrangement.scroll_beats() > 0.0f);
+    CHECK(arrangement.scroll_beats() < 10.0f);
+    CHECK(arrangement.vertical_scroll() > 0.0f);
+    CHECK(arrangement.vertical_scroll() < 100.0f);
+
+    for (int i = 0; i < 32; ++i) {
+        arrangement.update_smooth_scroll(view_width, view_height);
+    }
+    CHECK_NEAR(arrangement.scroll_beats(), 10.0f, 0.001f);
+    CHECK_NEAR(arrangement.vertical_scroll(), 100.0f, 0.001f);
+}
+
 void test_zoom_anchor_math() {
     Arrangement arrangement;
     ProjectModel project = make_test_project();
@@ -200,14 +231,95 @@ void test_zoom_anchor_math() {
     CHECK_NEAR(resolved_beat, 5.0, 0.001f);
 }
 
+void test_midi_note_view_follows_absolute_ticks() {
+    Clip clip;
+    clip.kind = ClipKind::Midi;
+    clip.length_beats = 2.0f;
+
+    MidiNote note;
+    note.start_tick = NW_MIDI_PPQ;
+    note.length_tick = NW_MIDI_PPQ / 2;
+    note.pitch = 60;
+    clip.notes.push_back(note);
+
+    const Rect short_clip = rect(200.0f, 40.0f, 200.0f, 148.0f);
+    const Rect before = midi_note_rect(clip, note, 200.0f, 100.0f, short_clip);
+    CHECK_NEAR(before.x, 300.0, 0.001);
+    CHECK_NEAR(before.w, 50.0, 0.001);
+
+    /* Stretching the clip does not move or resize its notes. */
+    clip.length_beats = 4.0f;
+    const Rect long_clip = rect(200.0f, 40.0f, 400.0f, 148.0f);
+    const Rect after = midi_note_rect(clip, note, 200.0f, 100.0f, long_clip);
+    CHECK_NEAR(after.x, 300.0, 0.001);
+    CHECK_NEAR(after.w, 50.0, 0.001);
+
+    /* Right trim hides notes beyond the edge and clips partial notes. */
+    const Rect hidden = midi_note_rect(
+        clip, note, 200.0f, 100.0f, rect(200.0f, 40.0f, 75.0f, 148.0f));
+    CHECK_EQ(hidden.w, 0.0);
+    const Rect partial = midi_note_rect(
+        clip, note, 200.0f, 100.0f, rect(200.0f, 40.0f, 125.0f, 148.0f));
+    CHECK_NEAR(partial.x, 300.0, 0.001);
+    CHECK_NEAR(partial.w, 25.0, 0.001);
+
+    /* Left trim shifts the source window, never the stored note ticks. */
+    clip.offset_beats = 0.5f;
+    const Rect shifted = midi_note_rect(clip, note, 200.0f, 100.0f, long_clip);
+    CHECK_NEAR(shifted.x, 250.0, 0.001);
+
+    MidiNote early = note;
+    early.start_tick = 0;
+    early.length_tick = NW_MIDI_PPQ / 4;
+    const Rect before_source =
+        midi_note_rect(clip, early, 200.0f, 100.0f, long_clip);
+    CHECK_EQ(before_source.w, 0.0);
+}
+
+void test_clip_handles_and_contiguous_margin() {
+    const ClipHandleRects handles = clip_handle_rects(rect(100.0f, 40.0f, 80.0f, 60.0f));
+    CHECK(handles.valid);
+    CHECK_NEAR(handles.left.x, 100.0f, 0.001f);
+    CHECK_NEAR(handles.left.y, 40.0f, 0.001f);
+    CHECK_NEAR(handles.left.w, 2.0f, 0.001f);
+    CHECK_NEAR(handles.left.h, 60.0f, 0.001f);
+    CHECK_NEAR(handles.right.x, 178.0f, 0.001f);
+    CHECK_NEAR(handles.right.w, 2.0f, 0.001f);
+    CHECK_NEAR(handles.right.h, 60.0f, 0.001f);
+    CHECK(!clip_handle_rects(rect(0.0f, 0.0f, 4.0f, 60.0f)).valid);
+
+    ProjectModel project;
+    project.tempo = 120.0;
+    TrackModel track;
+    track.id = project.allocate_id();
+    for (int i = 0; i < 3; ++i) {
+        ClipModel clip;
+        clip.id = project.allocate_id();
+        clip.start_time = i == 0 ? 0.0 : (i == 1 ? 2.0 : 5.0);
+        clip.duration = 2.0;
+        track.clips.push_back(clip);
+    }
+    project.tracks.push_back(track);
+
+    Arrangement arrangement;
+    EditorSelection selection;
+    arrangement.sync_from_project(project, selection, project.tempo);
+    CHECK(arrangement.clip_has_contiguous_next(0));
+    CHECK(!arrangement.clip_has_contiguous_next(1));
+    CHECK(!arrangement.clip_has_contiguous_next(2));
+}
+
 } // namespace
 
 int main() {
     test_arrangement_sync_and_loop();
     test_track_geometry_and_time_signature();
     test_scroll_bounds();
+    test_smooth_scroll();
     test_clamp_rect();
     test_zoom_anchor_math();
+    test_midi_note_view_follows_absolute_ticks();
+    test_clip_handles_and_contiguous_margin();
 
     std::cout << "phase6: " << g_checks << " checks, " << g_failures
               << " failures\n";

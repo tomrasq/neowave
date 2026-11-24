@@ -327,16 +327,21 @@ ProjectModel make_roundtrip_project() {
     audio.offset = 0.25;
     audio.duration = 0.02;
     audio.active_length = 960;
-    audio.audio_sample_rate = DEFAULT_SAMPLE_RATE;
-    audio.audio_channels = 2;
-    audio.audio_left.resize(960);
-    audio.audio_right.resize(960);
-    for (std::size_t i = 0; i < audio.audio_left.size(); ++i) {
-        audio.audio_left[i] = static_cast<float>(i % 31) / 64.0f;
-        audio.audio_right[i] = -audio.audio_left[i];
+
+    ClipSource audio_source;
+    audio_source.wav_file = "roundtrip.wav";
+    audio_source.stereo = true;
+    audio_source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    audio_source.audio_channels = 2;
+    audio_source.audio_left.resize(960);
+    audio_source.audio_right.resize(960);
+    for (std::size_t i = 0; i < audio_source.audio_left.size(); ++i) {
+        audio_source.audio_left[i] = static_cast<float>(i % 31) / 64.0f;
+        audio_source.audio_right[i] = -audio_source.audio_left[i];
     }
-    generate_peaks(audio.audio_left, &audio.peaks);
-    generate_peaks(audio.audio_right, &audio.peaks_r);
+    generate_peaks(audio_source.audio_left, &audio_source.peaks);
+    generate_peaks(audio_source.audio_right, &audio_source.peaks_r);
+    audio.source_id = project.add_clip_source(audio_source)->id;
     audio_track.clips.push_back(audio);
 
     FxEntry track_fx;
@@ -452,8 +457,31 @@ void verify_round_trip(const ProjectModel &before, const ProjectModel &after,
                 CHECK_EQ(y.length_ticks, x.length_ticks);
             } else {
                 CHECK_EQ(y.stereo, x.stereo);
+                const ClipSource *source_x =
+                    before.find_source_by_id(x.source_id);
+                const ClipSource *source_y =
+                    after.find_source_by_id(y.source_id);
+                CHECK(source_x != nullptr);
+                CHECK(source_y != nullptr);
+                if (source_y) CHECK(!source_y->wav_file.empty());
+                if (compare_audio && source_x && source_y) {
+                    CHECK_EQ(source_y->frame_count(), source_x->frame_count());
+                    CHECK_EQ(source_y->audio_sample_rate,
+                             source_x->audio_sample_rate);
+                    for (std::size_t i = 0;
+                         i < source_x->audio_left.size() &&
+                         i < source_y->audio_left.size(); ++i) {
+                        CHECK_NEAR(source_y->audio_left[i],
+                                   source_x->audio_left[i], 1e-6);
+                    }
+                    for (std::size_t i = 0;
+                         i < source_x->audio_right.size() &&
+                         i < source_y->audio_right.size(); ++i) {
+                        CHECK_NEAR(source_y->audio_right[i],
+                                   source_x->audio_right[i], 1e-6);
+                    }
+                }
             }
-            if (x.kind == ClipKind::Audio) CHECK(!y.wav_file.empty());
             CHECK_EQ(y.notes.size(), x.notes.size());
             for (std::size_t n = 0; n < x.notes.size() && n < y.notes.size();
                  ++n) {
@@ -462,18 +490,6 @@ void verify_round_trip(const ProjectModel &before, const ProjectModel &after,
                 CHECK_EQ(y.notes[n].pitch, x.notes[n].pitch);
                 CHECK_EQ(y.notes[n].velocity, x.notes[n].velocity);
                 CHECK(y.notes[n].id != kInvalidStableId);
-            }
-            if (compare_audio) {
-                CHECK_EQ(y.frame_count(), x.frame_count());
-                CHECK_EQ(y.audio_sample_rate, x.audio_sample_rate);
-                for (std::size_t i = 0; i < x.audio_left.size() &&
-                                        i < y.audio_left.size(); ++i) {
-                    CHECK_NEAR(y.audio_left[i], x.audio_left[i], 1e-6);
-                }
-                for (std::size_t i = 0; i < x.audio_right.size() &&
-                                        i < y.audio_right.size(); ++i) {
-                    CHECK_NEAR(y.audio_right[i], x.audio_right[i], 1e-6);
-                }
             }
         }
     }
@@ -772,16 +788,23 @@ void test_wav_export(TempDir &temp) {
     clip_a.start_time = 0.0;
     clip_a.duration = static_cast<double>(kFramesA) / DEFAULT_SAMPLE_RATE;
     clip_a.active_length = static_cast<std::int64_t>(kFramesA);
-    clip_a.audio_sample_rate = DEFAULT_SAMPLE_RATE;
-    clip_a.audio_channels = 2;
-    clip_a.audio_left.resize(kFramesA);
-    clip_a.audio_right.resize(kFramesA);
+
+    ClipSource source_a;
+    source_a.wav_file = "export-a.wav";
+    source_a.stereo = true;
+    source_a.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source_a.audio_channels = 2;
+    source_a.audio_left.resize(kFramesA);
+    source_a.audio_right.resize(kFramesA);
     for (std::size_t i = 0; i < kFramesA; ++i) {
         /* Values are exact binary fractions so the 32-bit float writer is
          * lossless; the tolerance only guards future writer changes. */
-        clip_a.audio_left[i] = static_cast<float>(i % 17) / 32.0f;
-        clip_a.audio_right[i] = -clip_a.audio_left[i] * 0.5f;
+        source_a.audio_left[i] = static_cast<float>(i % 17) / 32.0f;
+        source_a.audio_right[i] = -source_a.audio_left[i] * 0.5f;
     }
+    generate_peaks(source_a.audio_left, &source_a.peaks);
+    generate_peaks(source_a.audio_right, &source_a.peaks_r);
+    clip_a.source_id = project.add_clip_source(source_a)->id;
     a.clips.push_back(clip_a);
     project.tracks.push_back(a);
 
@@ -795,9 +818,14 @@ void test_wav_export(TempDir &temp) {
     clip_b.start_time = static_cast<double>(kStartB) / DEFAULT_SAMPLE_RATE;
     clip_b.duration = static_cast<double>(kFramesB) / DEFAULT_SAMPLE_RATE;
     clip_b.active_length = static_cast<std::int64_t>(kFramesB);
-    clip_b.audio_sample_rate = DEFAULT_SAMPLE_RATE;
-    clip_b.audio_channels = 1;
-    clip_b.audio_left.resize(kFramesB, 0.125f);
+
+    ClipSource source_b;
+    source_b.wav_file = "export-b.wav";
+    source_b.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source_b.audio_channels = 1;
+    source_b.audio_left.resize(kFramesB, 0.125f);
+    generate_peaks(source_b.audio_left, &source_b.peaks);
+    clip_b.source_id = project.add_clip_source(source_b)->id;
     b.clips.push_back(clip_b);
     project.tracks.push_back(b);
 
@@ -812,7 +840,14 @@ void test_wav_export(TempDir &temp) {
     clip_muted.duration =
         static_cast<double>(kMutedFrames) / DEFAULT_SAMPLE_RATE;
     clip_muted.active_length = kMutedFrames;
-    clip_muted.audio_left.assign(static_cast<std::size_t>(kMutedFrames), 1.0f);
+
+    ClipSource source_muted;
+    source_muted.wav_file = "export-muted.wav";
+    source_muted.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source_muted.audio_channels = 1;
+    source_muted.audio_left.assign(static_cast<std::size_t>(kMutedFrames), 1.0f);
+    generate_peaks(source_muted.audio_left, &source_muted.peaks);
+    clip_muted.source_id = project.add_clip_source(source_muted)->id;
     muted.clips.push_back(clip_muted);
     project.tracks.push_back(muted);
 
@@ -838,22 +873,28 @@ void test_wav_export(TempDir &temp) {
     CHECK_EQ(wav.frame_count(), kTotalFrames);
     CHECK_EQ(wav.samples.size(), kTotalFrames * 2);
 
-    for (std::size_t frame = 0; frame < kTotalFrames; ++frame) {
-        float expected_l = 0.0f;
-        float expected_r = 0.0f;
-        if (frame < kFramesA) {
-            expected_l += clip_a.audio_left[frame] * a.volume;
-            expected_r += clip_a.audio_right[frame] * a.volume;
+    const ClipSource *export_a = project.find_source_by_id(clip_a.source_id);
+    const ClipSource *export_b = project.find_source_by_id(clip_b.source_id);
+    CHECK(export_a != nullptr);
+    CHECK(export_b != nullptr);
+    if (export_a && export_b) {
+        for (std::size_t frame = 0; frame < kTotalFrames; ++frame) {
+            float expected_l = 0.0f;
+            float expected_r = 0.0f;
+            if (frame < kFramesA) {
+                expected_l += export_a->audio_left[frame] * a.volume;
+                expected_r += export_a->audio_right[frame] * a.volume;
+            }
+            if (frame >= static_cast<std::size_t>(kStartB) &&
+                frame < static_cast<std::size_t>(kStartB + kFramesB)) {
+                expected_l += export_b->audio_left[frame - kStartB] * b.volume;
+                expected_r += export_b->audio_left[frame - kStartB] * b.volume;
+            }
+            expected_l *= project.master.volume;
+            expected_r *= project.master.volume;
+            CHECK_NEAR(wav.samples[frame * 2], expected_l, 1e-6);
+            CHECK_NEAR(wav.samples[frame * 2 + 1], expected_r, 1e-6);
         }
-        if (frame >= static_cast<std::size_t>(kStartB) &&
-            frame < static_cast<std::size_t>(kStartB + kFramesB)) {
-            expected_l += clip_b.audio_left[frame - kStartB] * b.volume;
-            expected_r += clip_b.audio_left[frame - kStartB] * b.volume;
-        }
-        expected_l *= project.master.volume;
-        expected_r *= project.master.volume;
-        CHECK_NEAR(wav.samples[frame * 2], expected_l, 1e-6);
-        CHECK_NEAR(wav.samples[frame * 2 + 1], expected_r, 1e-6);
     }
 
     ProjectModel empty;
@@ -1032,8 +1073,15 @@ struct UndoFixture {
         first.duration = 4.0;
         first.offset = 0.0;
         first.active_length = seconds_to_samples(4.0, DEFAULT_SAMPLE_RATE);
-        first.audio_left.assign(static_cast<std::size_t>(first.active_length),
-                                0.1f);
+
+        ClipSource source_a;
+        source_a.wav_file = "undo-a.wav";
+        source_a.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+        source_a.audio_channels = 1;
+        source_a.audio_left.assign(static_cast<std::size_t>(first.active_length),
+                                   0.1f);
+        generate_peaks(source_a.audio_left, &source_a.peaks);
+        first.source_id = project.add_clip_source(source_a)->id;
         clip_a = first.id;
         a.clips.push_back(first);
 
@@ -1066,8 +1114,15 @@ struct UndoFixture {
         third.start_time = 0.0;
         third.duration = 3.0;
         third.active_length = seconds_to_samples(3.0, DEFAULT_SAMPLE_RATE);
-        third.audio_left.assign(static_cast<std::size_t>(third.active_length),
-                                0.2f);
+
+        ClipSource source_c;
+        source_c.wav_file = "undo-c.wav";
+        source_c.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+        source_c.audio_channels = 1;
+        source_c.audio_left.assign(static_cast<std::size_t>(third.active_length),
+                                   0.2f);
+        generate_peaks(source_c.audio_left, &source_c.peaks);
+        third.source_id = project.add_clip_source(source_c)->id;
         clip_c = third.id;
         b.clips.push_back(third);
         project.tracks.push_back(b);
@@ -1319,14 +1374,19 @@ void test_audio_recording_capture() {
     source_clip.start_time = 0.0;
     source_clip.duration = static_cast<double>(kFrames) / 48000.0;
     source_clip.active_length = static_cast<std::int64_t>(kFrames);
-    source_clip.audio_sample_rate = 48000;
-    source_clip.audio_channels = 1;
-    source_clip.audio_left.resize(kFrames);
+
+    ClipSource source_data;
+    source_data.wav_file = "recording-source.wav";
+    source_data.audio_sample_rate = 48000;
+    source_data.audio_channels = 1;
+    source_data.audio_left.resize(kFrames);
     for (std::size_t i = 0; i < kFrames; ++i) {
-        source_clip.audio_left[i] =
+        source_data.audio_left[i] =
             0.25f * std::sin(2.0 * 3.141592653589793 * 220.0 *
                              static_cast<double>(i) / 48000.0);
     }
+    generate_peaks(source_data.audio_left, &source_data.peaks);
+    source_clip.source_id = project.add_clip_source(source_data)->id;
     source_track.clips.push_back(source_clip);
     project.tracks.push_back(source_track);
 

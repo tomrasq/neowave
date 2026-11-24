@@ -92,7 +92,14 @@ void test_track_commands_are_undoable() {
     ClipModel clip;
     clip.id = project.allocate_id();
     clip.duration = 1.0;
-    clip.audio_left.assign(DEFAULT_SAMPLE_RATE, 0.25f);
+
+    ClipSource source;
+    source.wav_file = "track.wav";
+    source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source.audio_channels = 1;
+    source.audio_left.assign(DEFAULT_SAMPLE_RATE, 0.25f);
+    generate_peaks(source.audio_left, &source.peaks);
+    clip.source_id = project.add_clip_source(source)->id;
     CHECK(editor.add_clip(track.id, clip) != kEditNone);
     CHECK_EQ(project.tracks.front().clips.size(), 1);
 
@@ -123,14 +130,18 @@ void test_wav_import_clip() {
     CHECK(build_wav_import_clip(wav, 16000, 2.0, "tone.wav", &project, &clip,
                                 &error));
     CHECK(error.empty());
-    CHECK_EQ(clip.audio_left.size(), 16);
-    CHECK_EQ(clip.audio_sample_rate, 16000);
-    CHECK_EQ(clip.audio_channels, 1);
+    const ClipSource *source = project.find_source_by_id(clip.source_id);
+    CHECK(source != nullptr);
+    if (source) {
+        CHECK_EQ(source->audio_left.size(), 16);
+        CHECK_EQ(source->audio_sample_rate, 16000);
+        CHECK_EQ(source->audio_channels, 1);
+        for (float sample : source->audio_left) CHECK_NEAR(sample, 0.5f, 1e-6);
+        CHECK(!source->peaks.empty());
+    }
     CHECK(!clip.stereo);
     CHECK_NEAR(clip.start_time, 2.0, 1e-9);
     CHECK_NEAR(clip.duration, 16.0 / 16000.0, 1e-9);
-    for (float sample : clip.audio_left) CHECK_NEAR(sample, 0.5f, 1e-6);
-    CHECK(!clip.peaks.empty());
 
     TrackModel track;
     track.id = project.allocate_id();
@@ -149,6 +160,17 @@ ProjectModel make_phase7_project() {
     ProjectModel project;
     project.tempo = 128.0;
 
+    /* Sources are loaded before tracks, so allocate the source id first to
+     * keep every later stable id identical after a save/reload. */
+    ClipSource source;
+    source.wav_file = "clip.wav";
+    source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source.audio_channels = 1;
+    source.audio_left.assign(480, 0.2f);
+    source.peaks.max_data.assign(2, 0.2f);
+    source.peaks.min_data.assign(2, -0.2f);
+    const StableId source_id = project.add_clip_source(source)->id;
+
     TrackModel track;
     track.id = project.allocate_id();
     track.name = "LEAD";
@@ -157,10 +179,7 @@ ProjectModel make_phase7_project() {
     clip.id = project.allocate_id();
     clip.duration = 0.01;
     clip.active_length = 480;
-    clip.audio_left.assign(480, 0.2f);
-    clip.wav_file = "clip.wav";
-    clip.peaks.max_data.assign(2, 0.2f);
-    clip.peaks.min_data.assign(2, -0.2f);
+    clip.source_id = source_id;
     track.clips.push_back(clip);
 
     FxEntry fx;

@@ -20,7 +20,7 @@ constexpr double DEFAULT_TEMPO = 110.0;
 constexpr int DEFAULT_TIME_SIGNATURE_NUMERATOR = 4;
 constexpr int DEFAULT_TIME_SIGNATURE_DENOMINATOR = 4;
 constexpr int DEFAULT_SAMPLE_RATE = 48000;
-constexpr int PROJECT_FORMAT_VERSION = 2;
+constexpr int PROJECT_FORMAT_VERSION = 3;
 
 using StableId = std::uint64_t;
 constexpr StableId kInvalidStableId = 0;
@@ -65,8 +65,30 @@ struct FxEntry {
     std::string atom_path;
 };
 
+/* Immutable audio material, owned once by the project and shared by every
+ * clip instance that points at it. Copying a clip copies only its placement,
+ * never the PCM or peak data. MIDI notes stay with the instance so editing one
+ * MIDI clip does not change its siblings. */
+struct ClipSource {
+    StableId id = kInvalidStableId;
+    std::string wav_file;
+    bool stereo = false;
+    int audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    int audio_channels = 1;
+    std::vector<float> audio_left;
+    std::vector<float> audio_right;
+    PeakBuffer peaks;
+    PeakBuffer peaks_r;
+
+    std::size_t frame_count() const { return audio_left.size(); }
+    bool has_audio_data() const { return !audio_left.empty(); }
+};
+
 struct ClipModel {
     StableId id = kInvalidStableId;
+    /* Stable id into ProjectModel::clip_sources; zero for MIDI clips. Array
+     * indices would shift whenever a clip is inserted, so instances use ids. */
+    StableId source_id = kInvalidStableId;
     int legacy_id = 0;
     ClipKind kind = ClipKind::Audio;
     bool stereo = false;
@@ -80,15 +102,6 @@ struct ClipModel {
      * this for MIDI clips but derives it from duration when saving. */
     int length_ticks = 0;
 
-    std::string wav_file;
-    int audio_sample_rate = DEFAULT_SAMPLE_RATE;
-    int audio_channels = 1;
-    std::vector<float> audio_left;
-    std::vector<float> audio_right;
-
-    PeakBuffer peaks;
-    PeakBuffer peaks_r;
-
     std::vector<MidiNote> notes;
 
     bool selected = false;
@@ -96,8 +109,6 @@ struct ClipModel {
 
     std::int64_t start_samples(int sample_rate) const;
     std::int64_t end_samples(int sample_rate) const;
-    std::size_t frame_count() const { return audio_left.size(); }
-    bool has_audio_data() const { return !audio_left.empty(); }
 };
 
 struct TrackModel {
@@ -148,6 +159,7 @@ struct ProjectModel {
     LoopRegion loop;
     std::vector<TrackModel> tracks;
     MasterModel master;
+    std::vector<ClipSource> clip_sources;
 
     /* The loaded folder is metadata, not part of the serialized document. */
     std::string folder_path;
@@ -157,6 +169,16 @@ struct ProjectModel {
     StableId next_stable_id = 1;
 
     StableId allocate_id() { return next_stable_id++; }
+
+    /* Adds a source to the pool, assigning an id when needed. The returned
+     * pointer is invalidated by later pool insertions. */
+    ClipSource *add_clip_source(const ClipSource &source);
+    ClipSource *find_source_by_id(StableId id);
+    const ClipSource *find_source_by_id(StableId id) const;
+    ClipSource *source_for(const ClipModel &clip);
+    const ClipSource *source_for(const ClipModel &clip) const;
+    /* Drops sources no clip references; called before saving. */
+    void prune_unused_sources();
 
     TrackModel *find_track_by_index(int idx);
     const TrackModel *find_track_by_index(int idx) const;

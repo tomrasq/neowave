@@ -126,7 +126,7 @@ struct Renderer::FontData {
 };
 
 Renderer::Renderer() {
-    fonts_.resize(6);
+    fonts_.resize(7);
     batches_.reserve(32);
 }
 
@@ -154,7 +154,7 @@ void Renderer::cleanup() {
 
 bool Renderer::init_fonts(std::string *error) {
     cleanup();
-    fonts_.resize(6);
+    fonts_.resize(7);
 
     std::vector<unsigned char> sans_data;
     if (!read_asset("Inter_24pt-Regular.ttf", &sans_data, error)) return false;
@@ -167,6 +167,7 @@ bool Renderer::init_fonts(std::string *error) {
     const FontSpec specs[] = {
         {FontId::Tiny, "Inter_24pt-Regular.ttf", 13},
         {FontId::Small, "Inter_24pt-Regular.ttf", 16},
+        {FontId::SmallButton, "Inter_24pt-Regular.ttf", 15},
         {FontId::Medium, "Inter_24pt-Regular.ttf", 20},
         {FontId::Large, "Inter_24pt-Regular.ttf", 32},
     };
@@ -325,8 +326,11 @@ void Renderer::rectf_rounded(const Rect &r, Color c, int radius) {
         return;
     }
     const float rad = static_cast<float>(radius);
-    rectf(rect(r.x, r.y + rad, r.w, r.h - 2.0f * rad), c);
+    /* Tile non-overlapping strips. Overlapping translucent quads would
+     * blend twice across the middle and leave a visible darker band. */
     rectf(rect(r.x + rad, r.y, r.w - 2.0f * rad, r.h), c);
+    rectf(rect(r.x, r.y + rad, rad, r.h - 2.0f * rad), c);
+    rectf(rect(r.x + r.w - rad, r.y + rad, rad, r.h - 2.0f * rad), c);
 }
 
 void Renderer::gradient_v(const Rect &r, Color top, Color bottom) {

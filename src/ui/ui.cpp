@@ -10,6 +10,8 @@ namespace nw {
 namespace {
 
 constexpr float kListRowHeight = 22.0f;
+/* Slider value tips stay up briefly after the last change, then disappear. */
+constexpr int kValueTipFrames = 45;
 
 /* Original Neowave controls have no border: draw_frame() paints a single
  * translucent line along the bottom edge before the control fill. */
@@ -33,9 +35,61 @@ int layer_rank(UiLayer layer) {
     return static_cast<int>(layer);
 }
 
+bool same_rect(const Rect &a, const Rect &b) {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+void slider_value_text(const Widget &widget, char *out, std::size_t size) {
+    char fmt[16];
+    if (widget.precision < 0) {
+        std::snprintf(fmt, sizeof(fmt), "%%.%dg", -widget.precision);
+    } else {
+        std::snprintf(fmt, sizeof(fmt), "%%.%df", widget.precision);
+    }
+    std::snprintf(out, size, fmt, widget.value);
+}
+
+struct HorizontalSliderLayout {
+    float label_w = 0.0f;
+    float slider_x = 0.0f;
+    float slider_w = 0.0f;
+    float thumb_x = 0.0f;
+    float thumb_w = 8.0f;
+};
+
+HorizontalSliderLayout horizontal_slider_layout(const Widget &widget,
+                                                const Renderer &renderer) {
+    HorizontalSliderLayout layout;
+    const Rect &r = widget.rect;
+    if (!widget.label.empty()) {
+        /* nw_labeled_slider() measures the label plus a 6px gap, then
+         * nw_text_at_f() draws it with its own 4px inset. */
+        layout.label_w = renderer.text_width(widget.label.c_str(), FontId::Small) + 10.0f;
+        layout.label_w = std::min(layout.label_w, std::max(0.0f, r.w - 24.0f));
+    }
+    layout.slider_x = r.x;
+    layout.slider_w = r.w;
+    if (layout.label_w > 0.0f) {
+        layout.slider_x += layout.label_w + 6.0f;
+        layout.slider_w = std::max(0.0f, layout.slider_w - layout.label_w - 6.0f);
+    }
+    if (layout.slider_w < 8.0f) {
+        layout.slider_x = r.x;
+        layout.slider_w = r.w;
+    }
+    const float span = widget.max_value - widget.min_value;
+    const float t = span > 0.0f
+        ? std::max(0.0f, std::min(1.0f,
+            (widget.value - widget.min_value) / span)) : 0.0f;
+    layout.thumb_x = layout.slider_x +
+                     t * std::max(0.0f, layout.slider_w - layout.thumb_w);
+    return layout;
+}
+
 } // namespace
 
 void UI::begin(const UiInput &input) {
+    ++frame_;
     if (has_pending_mouse_) {
         mouse_x_ = pending_mouse_.mouse_x;
         mouse_y_ = pending_mouse_.mouse_y;
@@ -59,6 +113,12 @@ void UI::begin(const UiInput &input) {
         widget.changed = false;
         widget.seen = false;
         widget.hover = false;
+        if (widget.kind == WidgetKind::List) {
+            const float target = static_cast<float>(widget.list_scroll);
+            const float delta = target - widget.list_scroll_visual;
+            if (std::fabs(delta) < 0.05f) widget.list_scroll_visual = target;
+            else widget.list_scroll_visual += delta * 0.25f;
+        }
     }
 }
 
@@ -123,6 +183,9 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
     if (index < 0) {
         widgets_.push_back(spec);
         widget = &widgets_.back();
+        if (widget->kind == WidgetKind::List) {
+            widget->list_scroll_visual = static_cast<float>(widget->list_scroll);
+        }
     } else {
         widget = &widgets_[static_cast<std::size_t>(index)];
         widget->label = spec.label;
@@ -165,6 +228,7 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         if (spec.on_change) widget->on_change = spec.on_change;
         if (spec.on_draw) widget->on_draw = spec.on_draw;
     }
+    widget->clip_rect = current_clip_;
     widget->seen = true;
     widget->order = ++order_counter_;
     return *widget;
@@ -452,7 +516,20 @@ void UI::end_layer() {
 bool UI::begin_popup(const char *id, Rect r, bool modal,
                      PopupSurface surface) {
     if (!id || !*id) return false;
-    open_popup(id, r, modal, surface);
+    const int index = find_popup_index(id);
+    if (index >= 0) {
+        /* Preserve width/x set by the widget's click handler (e.g. UI::menu
+         * uses widget.rect.w so the dropdown matches the button width exactly).
+         * Position and height follow the current layout so callers can add a
+         * gap below a button or grow the popup with its content. */
+        Popup &popup = popups_[static_cast<std::size_t>(index)];
+        popup.rect.y = r.y;
+        popup.rect.h = r.h;
+        popup.modal = popup.modal || modal;
+        if (surface == PopupSurface::Panel) popup.surface = surface;
+    } else {
+        open_popup(id, r, modal, surface);
+    }
     begin_layer(UiLayer::Popup);
     current_popup_ = id;
     return true;
@@ -748,6 +825,7 @@ void UI::update_slider(Widget &widget, float mouse_x, float mouse_y) {
     if (std::fabs(next - widget.value) < 0.0001f) return;
     widget.value = next;
     widget.changed = true;
+    widget.value_tip_frame = frame_;
     any_changed_ = true;
     if (widget.on_change) widget.on_change(widget);
 }
@@ -793,7 +871,7 @@ void UI::activate(Widget &widget) {
             if (!was_open) {
                 open_popup(widget.popup_id.c_str(),
                            rect(widget.rect.x, widget.rect.y + widget.rect.h,
-                                180.0f, 160.0f), false);
+                                widget.rect.w, 120.0f), false);
             }
         }
         break;
@@ -941,14 +1019,14 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     case WidgetKind::Button:
     case WidgetKind::Menu: {
         if (widget.transparent) {
-            if (widget.pressed) renderer.rectf(r, kThemeButtonActive);
-            else if (widget.hover) renderer.rectf(r, kThemeBgLight);
+            if (widget.pressed) renderer.rectf_rounded(r, kThemeButtonActive, kUiCornerRadius);
+            else if (widget.hover) renderer.rectf_rounded(r, kThemeDropdownHover, kUiCornerRadius);
         } else {
             Color bg = kThemeButton;
             if (widget.pressed) bg = kThemeButtonActive;
             else if (widget.hover) bg = kThemeButtonLight;
             bottom_shadow(renderer, r, kThemeShadow);
-            renderer.rectf(r, bg);
+            renderer.rectf_rounded(r, bg, kUiCornerRadius);
         }
         if (widget.align_left) {
             renderer.text(r.x + 6.0f,
@@ -971,7 +1049,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         else if (widget.hover) bg = kThemeButtonLight;
         if (widget.value_bool) bg = widget.active_color;
         if (!widget.value_bool) bottom_shadow(renderer, r, kThemeShadow);
-        renderer.rectf(r, bg);
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
         const float size = static_cast<float>(widget.icon_size);
         renderer.icon(widget.icon,
                       rect(r.x + (r.w - size) * 0.5f,
@@ -986,7 +1064,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         else if (widget.pressed) bg = kThemeButtonActive;
         else if (widget.hover) bg = kThemeButtonLight;
         if (!widget.value_bool) bottom_shadow(renderer, r, kThemeShadow);
-        renderer.rectf(r, bg);
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
         draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
         break;
     }
@@ -1095,8 +1173,9 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         }
         renderer.rectf(rect(thumb_x, r.y - 1.0f, thumb_w, r.h + 2.0f),
                        kThemeSliderThumb);
-        renderer.text(slider_x + 2.0f, text_y, value_buf,
-                      kThemeTextLight, FontId::Small);
+
+        /* The transient value tip is painted in a final overlay pass so later
+         * sliders cannot cover it. */
         break;
     }
 
@@ -1106,7 +1185,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         else if (widget.hover) bg = widget.medium_bg ? kThemeBgLight : kThemeButtonLight;
         else if (widget.medium_bg) bg = kThemeBgMedium;
         bottom_shadow(renderer, r, kThemeShadow);
-        renderer.rectf(r, bg);
+        renderer.rectf_rounded(r, bg, kUiCornerRadius);
         const FontId font = widget.font;
         const float text_w = renderer.text_width(widget.text.c_str(), font);
         const float text_x = widget.center_text
@@ -1125,14 +1204,16 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     }
 
     case WidgetKind::List: {
-        bottom_shadow(renderer, r, kThemeShadow);
         renderer.rectf(r, kThemeDropdownBg);
         const float row_h = kListRowHeight;
+        const float visual_scroll = std::max(0.0f, widget.list_scroll_visual);
+        const int first_row = static_cast<int>(std::floor(visual_scroll));
+        const float row_offset = visual_scroll - static_cast<float>(first_row);
         renderer.scissor(r);
-        for (std::size_t i = static_cast<std::size_t>(widget.list_scroll);
+        for (std::size_t i = static_cast<std::size_t>(std::max(0, first_row));
              i < widget.items.size(); ++i) {
-            const float y = r.y + static_cast<float>(
-                static_cast<int>(i) - widget.list_scroll) * row_h;
+            const float y = r.y - row_offset * row_h +
+                            static_cast<float>(static_cast<int>(i) - first_row) * row_h;
             if (y + row_h > r.y + r.h) break;
             Color row_bg = rgba(0.0f, 0.0f, 0.0f, 0.0f);
             const int row = static_cast<int>(i);
@@ -1182,6 +1263,42 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     }
 }
 
+void UI::draw_value_tip(Renderer &renderer, const Widget &widget) const {
+    if (widget.kind != WidgetKind::Slider || widget.vertical_slider) return;
+    if (!widget.pressed &&
+        frame_ - widget.value_tip_frame >= kValueTipFrames) return;
+
+    char value_buf[48];
+    slider_value_text(widget, value_buf, sizeof(value_buf));
+    const HorizontalSliderLayout layout =
+        horizontal_slider_layout(widget, renderer);
+
+    const Rect &r = widget.rect;
+    const FontId tip_font = FontId::Mono;
+    const float tip_w = renderer.text_width(value_buf, tip_font) + 12.0f;
+    const float tip_h = renderer.text_height(tip_font) + 8.0f;
+    float tip_x = layout.thumb_x + layout.thumb_w * 0.5f - tip_w * 0.5f;
+    float tip_y = r.y + r.h + 4.0f;
+    if (screen_rect_.w > 0.0f) {
+        tip_x = std::max(screen_rect_.x,
+                         std::min(tip_x,
+                                  screen_rect_.x + screen_rect_.w - tip_w));
+    }
+    if (screen_rect_.h > 0.0f &&
+        tip_y + tip_h > screen_rect_.y + screen_rect_.h) {
+        tip_y = r.y - tip_h - 4.0f;
+    }
+
+    /* One translucent dark plate with the same 1px corner treatment as the
+     * other controls; the mono readout sits directly on top of it. */
+    const Rect tip = rect(tip_x, tip_y, tip_w, tip_h);
+    const Color tip_bg = rgba(kThemeBgDark.r, kThemeBgDark.g,
+                              kThemeBgDark.b, 0.8f);
+    renderer.rectf_rounded(tip, tip_bg, kUiCornerRadius);
+    renderer.text(tip_x + 6.0f, tip_y + 4.0f, value_buf,
+                  kThemeTextLight, tip_font);
+}
+
 void UI::draw(Renderer &renderer) const {
     std::vector<std::size_t> order;
     order.reserve(widgets_.size());
@@ -1194,12 +1311,30 @@ void UI::draw(Renderer &renderer) const {
         return wa.order < wb.order;
     });
 
-    /* Lower layers paint first so they cannot cover a popup's background. */
+    /* Lower layers paint first so they cannot cover a popup's background.
+     * Scrolling panels tag their controls with a clip rect so rows scrolled
+     * out of the viewport cannot paint over the ruler or transport. */
+    Rect active_clip{};
+    bool clipped = false;
     for (std::size_t index : order) {
         const Widget &widget = widgets_[index];
         if (!widget.visible || widget.layer == UiLayer::Popup) continue;
+        if (clipped && !same_rect(widget.clip_rect, active_clip)) {
+            renderer.clear_scissor();
+            clipped = false;
+        }
+        if (!clipped && widget.clip_rect.w > 0.0f && widget.clip_rect.h > 0.0f) {
+            renderer.scissor(widget.clip_rect);
+            active_clip = widget.clip_rect;
+            clipped = true;
+        }
         draw_widget(renderer, widget);
+        /* List rows manage their own scissor; restore the panel clip. */
+        if (clipped && widget.kind == WidgetKind::List) {
+            renderer.scissor(active_clip);
+        }
     }
+    if (clipped) renderer.clear_scissor();
 
     if (any_modal_popup() && screen_rect_.w > 0.0f && screen_rect_.h > 0.0f) {
         renderer.rectf(screen_rect_, kThemeBackdrop);
@@ -1211,11 +1346,7 @@ void UI::draw(Renderer &renderer) const {
         if (popup.surface == PopupSurface::Panel) {
             renderer.rectf(popup.rect, kThemeBgWindow);
         } else {
-            renderer.rectf(popup.rect, kThemeBgBorder);
-            renderer.rectf(rect(popup.rect.x + 1.0f, popup.rect.y + 1.0f,
-                                std::max(0.0f, popup.rect.w - 2.0f),
-                                std::max(0.0f, popup.rect.h - 2.0f)),
-                           kThemeDropdownBg);
+            renderer.rectf(popup.rect, kThemeDropdownBg);
         }
     }
 
@@ -1223,6 +1354,16 @@ void UI::draw(Renderer &renderer) const {
         const Widget &widget = widgets_[index];
         if (!widget.visible || widget.layer != UiLayer::Popup) continue;
         draw_widget(renderer, widget);
+    }
+
+    /* Value tips paint last so adjacent sliders cannot obscure them. Modal
+     * popups keep their backdrop free of floating readouts. */
+    if (!any_modal_popup()) {
+        for (std::size_t index : order) {
+            const Widget &widget = widgets_[index];
+            if (!widget.visible || widget.layer == UiLayer::Popup) continue;
+            draw_value_tip(renderer, widget);
+        }
     }
 }
 
