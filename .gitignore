@@ -1,6 +1,6 @@
 *.o
 *.d
-neowave-poc
+neowave
 project-dump
 phase1-tests
 phase2-tests

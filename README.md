@@ -51,12 +51,12 @@ in this environment.
 
 ```sh
 make
-./neowave-poc [project.nw]
+./neowave [project.nw]
 make test
 ./project-dump /path/to/project.nw
 ```
 
-The executable is still named `neowave-poc` for compatibility. It opens at
+The executable is named `neowave`. It opens at
 1680x940 with an empty project, matching the legacy application's startup view;
 set `NEOWAVE_TEST_DEMO=1` to populate the demo arrangement. It can be resized
 down to 640x360, and the static arrangement cache is rebuilt on resize. If FBO
@@ -87,12 +87,12 @@ profiling instructions, and screenshot comparison commands.
 ## Profiling and visual comparison
 
 ```sh
-NW_PROFILE=1 NW_PROFILE_LOG=/tmp/opencode/perf.log ./neowave-poc
+NW_PROFILE=1 NW_PROFILE_LOG=/tmp/opencode/perf.log ./neowave
 python3 tools/compare_perf.py baseline.log candidate.log \
   --metric avg_us --fail-over-pct 10
 
 NEOWAVE_SCREENSHOT=/tmp/opencode/frame.ppm NEOWAVE_SCREENSHOT_FRAME=3 \
-  ./neowave-poc
+  ./neowave
 python3 tools/compare_screenshots.py golden.ppm /tmp/opencode/frame.ppm
 ```
 

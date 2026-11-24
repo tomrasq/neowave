@@ -2085,9 +2085,17 @@ void declare_ui(App &app) {
         const std::string vol_id = "track.vol." + key;
         const std::string collapse_id = "track.collapse." + key;
 
+        const float sidebar_x = headers.x + kTrackSidebarInset;
+        const float button_size = 24.0f;
+        const float button_gap = 6.0f;
+        const float button_w = button_size * 4.0f + button_gap * 3.0f;
+        const float button_x = headers.x + sidebar_w - kTrackSidebarInset -
+                               button_w;
+        const float button_y = row_y + 8.0f;
+
         ui.icon_button(collapse_id.c_str(),
                        collapsed ? IconId::Expanded : IconId::Collapsed,
-                       rect(headers.x + 12.0f, row_y + row_h - 12.0f,
+                       rect(sidebar_x, row_y + row_h - kTrackCollapseInset,
                             12.0f, 12.0f),
                        [&app, track_id](Widget &) {
                            TrackModel *model = find_track_model(app, track_id);
@@ -2098,12 +2106,6 @@ void declare_ui(App &app) {
         if (Widget *widget = ui.find(collapse_id.c_str())) {
             widget->icon_size = 10;
         }
-
-        const float button_size = 24.0f;
-        const float button_gap = 6.0f;
-        const float button_w = button_size * 4.0f + button_gap * 3.0f;
-        const float button_x = headers.x + sidebar_w - 12.0f - button_w;
-        const float button_y = row_y + 8.0f;
 
         if (sidebar_w >= 150.0f) {
             ui.button(fx_id.c_str(), "FX",
@@ -2156,7 +2158,7 @@ void declare_ui(App &app) {
             }
             ui.icon_button(
                 delete_id.c_str(), IconId::Close,
-                rect(headers.x + 12.0f, button_y, 20.0f, 20.0f),
+                rect(sidebar_x, button_y, 20.0f, 20.0f),
                 [&app, track_id](Widget &) {
                     app.delete_track_id = track_id;
                     app.ui.close_all_popups();
@@ -2182,13 +2184,14 @@ void declare_ui(App &app) {
                 input_sources.insert(input_sources.begin() + 1, display);
             }
             ui.menu(input_id.c_str(), display.c_str(),
-                    rect(headers.x + 12.0f, row_y + 48.0f,
-                         sidebar_w - 24.0f, 28.0f),
+                    rect(sidebar_x, row_y + kTrackInputTopOffset,
+                         sidebar_w - 2.0f * kTrackSidebarInset, 28.0f),
                     input_popup.c_str());
 
             if (ui.popup_open(input_popup.c_str())) {
-                const Rect popup = rect(headers.x + 12.0f, row_y + 80.0f,
-                                        sidebar_w - 24.0f, 120.0f);
+                const Rect popup =
+                    rect(sidebar_x, row_y + kTrackInputTopOffset + 32.0f,
+                         sidebar_w - 2.0f * kTrackSidebarInset, 120.0f);
                 ui.begin_popup(input_popup.c_str(), popup);
                 int selected = -1;
                 for (std::size_t s = 0; s < input_sources.size(); ++s) {
@@ -2222,8 +2225,37 @@ void declare_ui(App &app) {
 
         const TrackControlLayout controls =
             track_control_layout(headers, row_y, row_h_full, collapsed);
+        /* Pan and Vol share one measured label column, so both faders start
+         * at the same x. Drawing labels separately keeps them aligned with the
+         * delete and collapse buttons without making the label clickable. */
+        const float track_label_w =
+            std::max(app.renderer.text_width("Pan", FontId::Small),
+                     app.renderer.text_width("Vol", FontId::Small)) +
+            kTrackSliderLabelGap;
+        const float control_right = sidebar_x + sidebar_w -
+                                    2.0f * kTrackSidebarInset;
+        auto declare_track_label = [&ui](const std::string &id,
+                                         const char *text, const Rect &r) {
+            ui.custom(id.c_str(), r, [text](Renderer &renderer,
+                                            const Rect &label_rect) {
+                renderer.text(label_rect.x,
+                              label_rect.y +
+                                  (label_rect.h -
+                                   renderer.text_height(FontId::Small)) *
+                                      0.5f,
+                              text, kThemeText, FontId::Small);
+            });
+        };
+
         if (controls.show_pan) {
-            ui.slider(pan_id.c_str(), "Pan", controls.pan,
+            declare_track_label("track.pan.label." + key, "Pan",
+                                rect(sidebar_x, controls.pan.y,
+                                     track_label_w, controls.pan.h));
+            const float slider_x = sidebar_x + track_label_w;
+            ui.slider(pan_id.c_str(), "",
+                      rect(slider_x, controls.pan.y,
+                           std::max(0.0f, control_right - slider_x),
+                           controls.pan.h),
                       -1.0f, 1.0f, track->pan,
                       [&app, track_id](Widget &widget) {
                           TrackModel *model = find_track_model(app, track_id);
@@ -2234,7 +2266,14 @@ void declare_ui(App &app) {
                       }, true, 2);
         }
         if (controls.show_vol) {
-            ui.slider(vol_id.c_str(), "Vol", controls.vol,
+            declare_track_label("track.vol.label." + key, "Vol",
+                                rect(sidebar_x, controls.vol.y,
+                                     track_label_w, controls.vol.h));
+            const float slider_x = sidebar_x + track_label_w;
+            ui.slider(vol_id.c_str(), "",
+                      rect(slider_x, controls.vol.y,
+                           std::max(0.0f, control_right - slider_x),
+                           controls.vol.h),
                       kMinVolumeDb, kMaxVolumeDb, gain_to_db(track->volume),
                       [&app, track_id](Widget &widget) {
                           TrackModel *model = find_track_model(app, track_id);

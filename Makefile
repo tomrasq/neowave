@@ -20,7 +20,7 @@ else
 JACK_LIBS :=
 endif
 
-TARGET := neowave-poc
+TARGET := neowave
 DUMP_TARGET := project-dump
 TEST_TARGET := phase1-tests
 PHASE2_TEST_TARGET := phase2-tests

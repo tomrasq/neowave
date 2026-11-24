@@ -85,6 +85,12 @@ void test_theme_constants() {
     CHECK_NEAR(kTimelineHeight, 40.0f, 0.0001f);
     CHECK_NEAR(kTrackHeight, 148.0f, 0.0001f);
     CHECK_NEAR(kTrackControlSliderHeight, 8.0f, 0.0001f);
+    CHECK_NEAR(kTrackSidebarInset, 12.0f, 0.0001f);
+    CHECK_NEAR(kTrackCollapseInset, 16.0f, 0.0001f);
+    CHECK_NEAR(kTrackInputTopOffset, 44.0f, 0.0001f);
+    CHECK_NEAR(kTrackSliderLabelGap, 8.0f, 0.0001f);
+    CHECK_NEAR(kTrackPanBottomOffset, 56.0f, 0.0001f);
+    CHECK_NEAR(kTrackVolBottomOffset, 34.0f, 0.0001f);
     CHECK_NEAR(kSidebarWidth, 260.0f, 0.0001f);
     CHECK_NEAR(kBasePixelsPerSecond, 200.0f, 0.0001f);
 }
@@ -141,8 +147,8 @@ void test_track_control_layout() {
         track_control_layout(headers, 100.0f, kTrackHeight, false);
     CHECK(normal.show_pan);
     CHECK(normal.show_vol);
-    CHECK_NEAR(normal.pan.y, 196.0f, 0.001f);
-    CHECK_NEAR(normal.vol.y, 218.0f, 0.001f);
+    CHECK_NEAR(normal.pan.y, 192.0f, 0.001f);
+    CHECK_NEAR(normal.vol.y, 214.0f, 0.001f);
     CHECK_NEAR(normal.pan.h, kTrackControlSliderHeight, 0.001f);
     CHECK_NEAR(normal.vol.h, kTrackControlSliderHeight, 0.001f);
 
@@ -153,8 +159,8 @@ void test_track_control_layout() {
         track_control_layout(headers, bottom_y, kTrackHeight, false);
     CHECK(bottom.show_pan);
     CHECK(bottom.show_vol);
-    CHECK_NEAR(bottom.pan.y, 658.0f, 0.001f);
-    CHECK_NEAR(bottom.vol.y, 680.0f, 0.001f);
+    CHECK_NEAR(bottom.pan.y, 654.0f, 0.001f);
+    CHECK_NEAR(bottom.vol.y, 676.0f, 0.001f);
     CHECK(bottom.pan.y > 648.0f);
     CHECK(bottom.vol.y > 670.0f);
 
@@ -168,6 +174,7 @@ void test_track_control_layout() {
         track_control_layout(headers, 100.0f, kTrackCollapsedHeight, true);
     CHECK(!collapsed.show_pan);
     CHECK(collapsed.show_vol);
+    CHECK_NEAR(collapsed.vol.y, 142.0f, 0.001f);
 
     const TrackControlLayout narrow = track_control_layout(
         rect(0.0f, 100.0f, 140.0f, 600.0f), 100.0f, kTrackHeight, false);
