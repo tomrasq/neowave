@@ -10,40 +10,66 @@ namespace nw {
 
 namespace {
 
-const Color kMeterGreen   = c255(98, 236, 134);
-const Color kMeterYellow  = c255(255, 205, 120);
-const Color kMeterRed     = c255(242, 56, 68);
+constexpr float kMeterWidth = 14.0f;
+constexpr float kMeterMaxHeight = 480.0f;
+constexpr float kClipHoldSeconds = 1.5f;
 
-Color meter_color(float t) {
-    if (t < 0.70f) return kMeterGreen;
-    if (t < 0.88f) return kMeterYellow;
-    return kMeterRed;
+float linear_to_db(float linear) {
+    if (linear <= 0.00001f) return -60.0f;
+    const float db = 20.0f * std::log10(linear);
+    if (db < -60.0f) return -60.0f;
+    return db;
 }
 
-void draw_meter_bar(Renderer &renderer, const Rect &r, float level, float peak) {
-    if (r.w <= 0.0f || r.h <= 0.0f) return;
+float db_to_normalized(float db) {
+    if (db <= -60.0f) return 0.0f;
+    if (db >= 0.0f) return 1.0f;
+    return (db + 60.0f) / 60.0f;
+}
 
-    renderer.rectf_rounded(r, kThemeBgDark, 1);
+Color lerp_color(Color a, Color b, float t) {
+    if (t <= 0.0f) return a;
+    if (t >= 1.0f) return b;
+    return rgba(a.r + t * (b.r - a.r),
+                a.g + t * (b.g - a.g),
+                a.b + t * (b.b - a.b));
+}
 
-    const int segments = std::max(4, static_cast<int>(r.h / 14.0f));
-    const float gap = 2.0f;
-    const float seg_h =
-        (r.h - 4.0f - static_cast<float>(segments - 1) * gap) /
-        static_cast<float>(segments);
-    if (seg_h <= 0.0f) return;
+void draw_meter_bar(Renderer &renderer, float x, float y, float h,
+                    float level) {
+    if (h <= 0.0f) return;
 
-    for (int i = 0; i < segments; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(segments);
-        if (level <= t) continue;
-        const float y = r.y + r.h - 2.0f -
-                        static_cast<float>(i + 1) * seg_h -
-                        static_cast<float>(i) * gap;
-        renderer.rectf(rect(r.x + 2.0f, y, r.w - 4.0f, seg_h), meter_color(t));
+    renderer.rectf(rect(x, y, kMeterWidth, h), kThemeBgDark);
+    const float fill = db_to_normalized(linear_to_db(level));
+    if (fill <= 0.001f) return;
+
+    const Color bottom = c255(0, 255, 77);
+    const Color mid1 = c255(204, 255, 77);
+    const Color mid2 = c255(255, 128, 77);
+    const Color top = c255(255, 0, 77);
+
+    const float bottom_y = y + h;
+    const float active_top = bottom_y - h * fill;
+    const int slices = static_cast<int>(h * fill);
+    for (int i = 0; i < slices; ++i) {
+        const float sy = active_top + static_cast<float>(i);
+        const float t = (bottom_y - sy) / h;
+        Color color;
+        if (t <= 0.70f) {
+            color = lerp_color(bottom, mid1, t / 0.70f);
+        } else if (t <= 0.90f) {
+            color = lerp_color(mid1, mid2, (t - 0.70f) / 0.20f);
+        } else {
+            color = lerp_color(mid2, top, (t - 0.90f) / 0.10f);
+        }
+        renderer.rectf(rect(x, std::floor(sy), kMeterWidth, 1.0f), color);
     }
+}
 
-    const float peak_y = r.y + r.h - 2.0f -
-                         std::max(0.0f, std::min(1.0f, peak)) * (r.h - 4.0f);
-    renderer.rectf(rect(r.x, peak_y - 1.0f, r.w, 2.0f), kThemeTextLight);
+void draw_right_text(Renderer &renderer, const char *text, float right,
+                     float y, Color color) {
+    const float width = renderer.text_width(text, FontId::Mono);
+    renderer.text(right - width, y, text, color, FontId::Mono);
 }
 
 void draw_needle(Renderer &renderer, const Layout &layout,
@@ -53,18 +79,19 @@ void draw_needle(Renderer &renderer, const Layout &layout,
     if (ppb <= 0.0f) return;
 
     const float beat = static_cast<float>(arrangement.beat_from_time(loop_time));
-    const float x = a.x + (beat - arrangement.scroll_beats()) * ppb;
-    if (x < a.x || x > a.x + a.w) return;
+    const float needle_x = a.x + (beat - arrangement.scroll_beats()) * ppb;
+    if (needle_x < a.x || needle_x > a.x + a.w) return;
 
-    renderer.rectf(rect(x - 4.0f, a.y, 8.0f, a.h),
-                   rgba(kThemeNeedle.r, kThemeNeedle.g,
-                        kThemeNeedle.b, 0.16f));
-    renderer.rectf(rect(x - 1.0f, a.y, 2.0f, a.h), kThemeNeedle);
-
-    renderer.line(x - 5.0f, layout.ruler.y + 1.0f, x,
-                  layout.ruler.y + 9.0f, 2.0f, kThemeNeedle);
-    renderer.line(x, layout.ruler.y + 9.0f, x + 5.0f,
-                  layout.ruler.y + 1.0f, 2.0f, kThemeNeedle);
+    const int x = static_cast<int>(needle_x) + 1;
+    renderer.scissor(a);
+    renderer.rectf(rect(static_cast<float>(x - 1), a.y, 2.0f, a.h),
+                   kThemeNeedle);
+    for (int i = 0; i < 10; ++i) {
+        const int w = 10 - i;
+        renderer.rectf(rect(static_cast<float>(x - w / 2), a.y + i,
+                            static_cast<float>(w), 1.0f), kThemeNeedle);
+    }
+    renderer.clear_scissor();
 }
 
 void draw_selection(Renderer &renderer, const OverlayState &state) {
@@ -95,25 +122,25 @@ void draw_clock(Renderer &renderer, const Rect &box, double loop_time,
 
     const char *reference = "00:00.000";
     const FontId font = FontId::Large;
+    /* The legacy clock lays each character in an integer-width slot from
+     * the same reference reading, then centres the block in the box. */
     float slots[16] = {};
     float total_width = 0.0f;
     for (int i = 0; clock_buf[i] && i < 16; ++i) {
-        slots[i] = reference[i]
-            ? char_width(renderer, reference[i], font)
-            : char_width(renderer, clock_buf[i], font);
+        const char ch = reference[i] ? reference[i] : clock_buf[i];
+        slots[i] = std::floor(char_width(renderer, ch, font) + 0.5f);
         total_width += slots[i];
     }
 
-    renderer.rectf_rounded(box, kThemeBgDark, 1);
-    renderer.rectf(rect(box.x, box.y + box.h - 1.0f, box.w, 1.0f),
-                   kThemeShadow);
+    renderer.rectf(box, kThemeBgDark);
 
-    const float text_y = box.y + std::max(4.0f, (box.h - 28.0f) * 0.5f);
-    float x = box.x + std::max(4.0f, (box.w - total_width) * 0.5f);
+    const float text_y =
+        box.y + (box.h - renderer.text_height(font)) * 0.5f;
+    float x = box.x + std::floor((box.w - total_width) * 0.5f) + 1.0f;
     for (int i = 0; clock_buf[i] && i < 16; ++i) {
         const char text[2] = {clock_buf[i], '\0'};
         const float glyph_w = char_width(renderer, clock_buf[i], font);
-        renderer.text(x + std::max(0.0f, (slots[i] - glyph_w) * 0.5f),
+        renderer.text(x + std::floor((slots[i] - glyph_w) * 0.5f),
                       text_y, text, kThemeAccentLight, font);
         x += slots[i];
     }
@@ -128,24 +155,74 @@ void draw_clock(Renderer &renderer, const Rect &box, double loop_time,
 
 void draw_master_meters(Renderer &renderer, const Layout &layout,
                         const OverlayState &state) {
-    const Rect &m = layout.master;
-    if (m.w <= 40.0f || m.h <= 10.0f) return;
+    const Rect &m = layout.meters;
+    if (m.w <= 0.0f || m.h <= 0.0f) return;
 
-    const float bar_w = std::min(180.0f, m.w * 0.28f);
-    const float bar_h = 8.0f;
-    const float y = m.y + m.h - bar_h - 10.0f;
-    const float x = m.x + m.w - bar_w - 16.0f;
+    const float right_edge = m.x + m.w - 6.0f;
+    const float bar_r = right_edge - kMeterWidth;
+    const float bar_l = bar_r - kMeterWidth - 4.0f;
+    const float h = std::max(1.0f, std::min(kMeterMaxHeight,
+                                            m.h - 6.0f));
+    const float y = m.y + m.h - h - 6.0f;
 
-    renderer.rectf(rect(x - 6.0f, y - 5.0f, bar_w * 2.0f + 18.0f,
-                        bar_h + 12.0f), kThemeBgDark);
-    const float half = (bar_w - 4.0f) * 0.5f;
-    renderer.rectf(rect(x, y, half, bar_h), kThemeBgMedium);
-    renderer.rectf(rect(x + half + 4.0f, y, half, bar_h), kThemeBgMedium);
-    renderer.rectf(rect(x, y, half * std::max(0.0f, std::min(1.0f, state.meter_l)),
-                        bar_h), kMeterGreen);
-    renderer.rectf(rect(x + half + 4.0f, y,
-                        half * std::max(0.0f, std::min(1.0f, state.meter_r)),
-                        bar_h), kMeterGreen);
+    draw_meter_bar(renderer, bar_l, y, h, state.meter_l);
+    draw_meter_bar(renderer, bar_r, y, h, state.meter_r);
+
+    const float text_right = bar_l - 8.0f;
+    if (text_right <= 0.0f) return;
+
+    char level[64];
+    std::snprintf(level, sizeof(level), "L %.1f dB",
+                  linear_to_db(state.meter_l));
+    draw_right_text(renderer, level, text_right, y + 2.0f, kThemeText);
+    std::snprintf(level, sizeof(level), "R %.1f dB",
+                  linear_to_db(state.meter_r));
+    draw_right_text(renderer, level, text_right, y + 18.0f, kThemeText);
+
+    float clip_y = y + 34.0f;
+    if (state.clip_hold_l > 0.0f) {
+        std::snprintf(level, sizeof(level), "L +%.1f dB CLIP",
+                      state.clip_db_l);
+        draw_right_text(renderer, level, text_right, clip_y,
+                        kThemeAccentRed);
+        clip_y += 16.0f;
+    }
+    if (state.clip_hold_r > 0.0f) {
+        std::snprintf(level, sizeof(level), "R +%.1f dB CLIP",
+                      state.clip_db_r);
+        draw_right_text(renderer, level, text_right, clip_y,
+                        kThemeAccentRed);
+    }
+}
+
+void update_meter_state(OverlayState &state, float meter_l, float meter_r,
+                        float dt) {
+    const float release = std::exp(-7.0f * dt);
+    state.meter_l = meter_l > state.meter_l ? meter_l : state.meter_l * release;
+    state.meter_r = meter_r > state.meter_r ? meter_r : state.meter_r * release;
+
+    state.peak_l = meter_l > state.peak_l ? meter_l : state.peak_l - dt * 0.45f;
+    state.peak_r = meter_r > state.peak_r ? meter_r : state.peak_r - dt * 0.45f;
+    state.peak_l = std::max(0.0f, state.peak_l);
+    state.peak_r = std::max(0.0f, state.peak_r);
+
+    if (meter_l > 1.0f) {
+        const float db = linear_to_db(meter_l);
+        if (db > state.clip_db_l) state.clip_db_l = db;
+        state.clip_hold_l = kClipHoldSeconds;
+    } else if (state.clip_hold_l > 0.0f) {
+        state.clip_hold_l = std::max(0.0f, state.clip_hold_l - dt);
+        if (state.clip_hold_l <= 0.0f) state.clip_db_l = 0.0f;
+    }
+
+    if (meter_r > 1.0f) {
+        const float db = linear_to_db(meter_r);
+        if (db > state.clip_db_r) state.clip_db_r = db;
+        state.clip_hold_r = kClipHoldSeconds;
+    } else if (state.clip_hold_r > 0.0f) {
+        state.clip_hold_r = std::max(0.0f, state.clip_hold_r - dt);
+        if (state.clip_hold_r <= 0.0f) state.clip_db_r = 0.0f;
+    }
 }
 
 } // namespace
@@ -164,15 +241,7 @@ void draw_overlay(Renderer &renderer, const Layout &layout,
                   float dt, bool playing) {
     if (dt < 0.0f) dt = 0.0f;
     if (dt > 0.1f) dt = 0.1f;
-
-    const float follow = 1.0f - std::exp(-dt * 18.0f);
-    state.meter_l += (meter_l - state.meter_l) * follow;
-    state.meter_r += (meter_r - state.meter_r) * follow;
-
-    state.peak_l = meter_l > state.peak_l ? meter_l : state.peak_l - dt * 0.45f;
-    state.peak_r = meter_r > state.peak_r ? meter_r : state.peak_r - dt * 0.45f;
-    state.peak_l = std::max(0.0f, state.peak_l);
-    state.peak_r = std::max(0.0f, state.peak_r);
+    update_meter_state(state, meter_l, meter_r, dt);
 
     draw_clock(renderer, transport_clock_rect(renderer, layout),
                loop_time, playing);
@@ -183,22 +252,6 @@ void draw_overlay(Renderer &renderer, const Layout &layout,
 
     draw_needle(renderer, layout, arrangement, loop_time);
     draw_master_meters(renderer, layout, state);
-
-    const Rect &m = layout.meters;
-    const float bar_w = (m.w - 20.0f) * 0.5f;
-    const float bar_y = m.y + 24.0f;
-    const float bar_h = m.h - 32.0f;
-    if (bar_w > 2.0f && bar_h > 4.0f) {
-        renderer.text(m.x + 5.0f, m.y + 7.0f, "L", kThemeText,
-                      FontId::Small);
-        renderer.text(m.x + bar_w + 15.0f, m.y + 7.0f, "R", kThemeText,
-                      FontId::Small);
-        draw_meter_bar(renderer, rect(m.x + 4.0f, bar_y, bar_w, bar_h),
-                       state.meter_l, state.peak_l);
-        draw_meter_bar(renderer,
-                       rect(m.x + bar_w + 12.0f, bar_y, bar_w, bar_h),
-                       state.meter_r, state.peak_r);
-    }
 }
 
 } // namespace nw

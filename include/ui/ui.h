@@ -116,6 +116,14 @@ struct Widget {
     int icon_size = 16;
     Color active_color = kThemeAccent;
 
+    /* Old-style menu rows paint no button face and align their label left. */
+    bool transparent = false;
+    bool align_left = false;
+
+    /* Legacy text-field styling: medium recessed background, centered text. */
+    bool medium_bg = false;
+    bool center_text = false;
+
     std::string text;
     std::size_t cursor = 0;
     /* 1 when on_change was caused by Enter in a text field. */

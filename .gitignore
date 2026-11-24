@@ -10,4 +10,6 @@ phase5-tests
 phase6-tests
 phase7-tests
 phase8-tests
+phase9-tests
+__pycache__/
 .DS_Store

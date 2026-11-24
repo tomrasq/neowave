@@ -13,6 +13,10 @@ struct OverlayState {
     float meter_r = 0.0f;
     float peak_l = 0.0f;
     float peak_r = 0.0f;
+    float clip_hold_l = 0.0f;
+    float clip_hold_r = 0.0f;
+    float clip_db_l = 0.0f;
+    float clip_db_r = 0.0f;
     bool selecting = false;
     Rect selection_rect{};
 };

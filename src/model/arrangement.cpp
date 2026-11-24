@@ -29,16 +29,15 @@ void vline(Renderer &renderer, float x, float y, float h, Color c,
 
 void draw_ruler(Renderer &renderer, const Arrangement &arrangement,
                 const Layout &layout) {
-    fill(renderer, layout.ruler, kThemeBgLight);
+    /* The strip spans the window; the meter column shares its right edge. */
+    fill(renderer, rect(layout.ruler.x, layout.ruler.y,
+                        static_cast<float>(layout.width) - layout.ruler.x,
+                        layout.ruler.h), kThemeBgLight);
     fill(renderer, layout.corner, kThemeBgBase);
-    hline(renderer, layout.ruler.x,
-          layout.ruler.y + layout.ruler.h - 1.0f,
-          layout.ruler.w, kThemeBgBorder);
-    vline(renderer, layout.corner.x + layout.corner.w - 1.0f,
-          layout.corner.y, layout.corner.h, kThemeBgBorder);
 
     const float ppb = arrangement.pixels_per_beat();
     if (ppb <= 0.0f) return;
+    const int numerator = std::max(1, arrangement.time_signature_numerator());
     const float seconds_per_beat =
         static_cast<float>(60.0 / std::max(1.0, arrangement.tempo()));
 
@@ -47,26 +46,30 @@ void draw_ruler(Renderer &renderer, const Arrangement &arrangement,
         arrangement.scroll_beats() + layout.ruler.w / ppb + 1.0f;
 
     for (float beat = first_beat; beat <= last_beat; beat += 1.0f) {
-        const float x = layout.ruler.x +
-                        (beat - arrangement.scroll_beats()) * ppb;
+        const float x = std::floor(
+            layout.ruler.x + (beat - arrangement.scroll_beats()) * ppb);
         if (x < layout.ruler.x || x > layout.ruler.x + layout.ruler.w) continue;
-        const bool measure =
-            std::fabs(std::fmod(beat, 4.0f)) < 0.001f;
+        const int index = static_cast<int>(beat);
+        const bool measure = index % numerator == 0;
 
         if (measure) {
-            vline(renderer, x, layout.ruler.y, 2.0f, kThemeGridMeasure, 2.0f);
+            vline(renderer, x, layout.ruler.y, layout.ruler.h,
+                  kThemeGridMeasure, 2.0f);
             char label[32];
             std::snprintf(label, sizeof(label), "%d.1",
-                          static_cast<int>(beat / 4.0f) + 1);
-            renderer.text(x + 5.0f, layout.ruler.y + 2.0f, label,
+                          index / numerator + 1);
+            /* nw_text_at_f() adds a 4px left inset and vertically centers
+             * text inside the legacy label rectangle (y + 2, 18px tall,
+             * 16px font), so the ink starts at x + 8 and y + 3. */
+            renderer.text(x + 8.0f, layout.ruler.y + 3.0f, label,
                           kThemeText, FontId::Small);
             if (beat <= 0.001f) {
-                renderer.text(x + 5.0f, layout.ruler.y + 19.0f, "0s",
+                renderer.text(x + 8.0f, layout.ruler.y + 20.0f, "0s",
                               kThemeTextDim, FontId::Small);
             } else {
                 std::snprintf(label, sizeof(label), "%.1fs",
                               beat * seconds_per_beat);
-                renderer.text(x + 5.0f, layout.ruler.y + 19.0f, label,
+                renderer.text(x + 8.0f, layout.ruler.y + 20.0f, label,
                               kThemeTextDim, FontId::Small);
             }
         } else {
@@ -104,71 +107,108 @@ void draw_grid(Renderer &renderer, const Arrangement &arrangement,
     const Rect &a = layout.arrange;
     fill(renderer, a, kThemeBgWindow);
 
-    /* The original paints the beat grid first, then a translucent lane wash,
-     * so the grid stays visible but sits behind clips and lane tint. */
-    if (arrangement.grid_visible()) {
-        const float ppb = arrangement.pixels_per_beat();
-        if (ppb > 0.0f) {
-            const float first_beat = std::floor(arrangement.scroll_beats());
-            const float last_beat =
-                arrangement.scroll_beats() + a.w / ppb + 1.0f;
+    /* The original paints the grid per lane: an empty arrangement has no
+     * visible grid, and a translucent lane wash sits above the grid lines. */
+    const float ppb = arrangement.pixels_per_beat();
+    const int numerator = std::max(1, arrangement.time_signature_numerator());
+    const float first_beat = std::floor(arrangement.scroll_beats());
+    const float last_beat = arrangement.scroll_beats() + a.w / ppb + 1.0f;
+    const float scroll_y = arrangement.vertical_scroll();
+
+    for (int i = 0; i < arrangement.track_count(); ++i) {
+        const float top = a.y + arrangement.track_top(i) - scroll_y;
+        const float bottom = a.y + arrangement.track_bottom(i) - scroll_y;
+        if (bottom <= a.y || top >= a.y + a.h) continue;
+        const float visible_top = std::max(top, a.y);
+        const float visible_bottom = std::min(bottom, a.y + a.h);
+
+        if (arrangement.grid_visible() && ppb > 0.0f) {
             for (float beat = first_beat; beat <= last_beat; beat += 1.0f) {
-                const float x =
-                    a.x + (beat - arrangement.scroll_beats()) * ppb;
+                const float x = std::floor(
+                    a.x + (beat - arrangement.scroll_beats()) * ppb);
                 if (x < a.x || x > a.x + a.w) continue;
-                const bool measure = std::fabs(std::fmod(beat, 4.0f)) < 0.001f;
-                vline(renderer, x, a.y, a.h,
+                const bool measure = static_cast<int>(beat) % numerator == 0;
+                vline(renderer, x, visible_top, visible_bottom - visible_top,
                       measure ? kThemeGridMeasure : kThemeGridBeat,
                       measure ? 2.0f : 1.0f);
             }
         }
-    }
-
-    const float step = arrangement.track_height();
-    const float scroll_y = arrangement.vertical_scroll();
-    const int rows = arrangement.track_count();
-    for (int i = 0; i < rows; ++i) {
-        const float top = a.y + static_cast<float>(i) * step - scroll_y;
-        const float bottom = top + step;
-        if (bottom <= a.y || top >= a.y + a.h) continue;
-        const float visible_top = std::max(top, a.y);
-        const float visible_bottom = std::min(bottom, a.y + a.h);
         fill(renderer, rect(a.x, visible_top, a.w,
                             visible_bottom - visible_top), kThemeLane);
-        if (bottom <= a.y + a.h) {
-            hline(renderer, a.x, bottom - 1.0f, a.w, kThemeBgBorder);
-        }
     }
 }
 
-void draw_waveform(Renderer &renderer, const Clip &clip, const Rect &r) {
+void draw_waveform(Renderer &renderer, const Clip &clip,
+                   const Arrangement &arrangement, float x_start,
+                   const Rect &r) {
     const PeakBuffer &peaks = clip.peaks;
-    if (peaks.capacity() == 0) return;
-
-    const float inner_x = r.x + 1.0f;
-    const float inner_w = std::max(1.0f, r.w - 2.0f);
-    const float center_y = r.y + r.h * 0.5f;
-    const float amp = r.h * 0.42f;
     const std::size_t count = peaks.capacity();
+    if (count == 0 || r.w <= 0.0f) return;
 
-    for (int px = 0; px < static_cast<int>(inner_w); ++px) {
-        const std::size_t begin =
-            static_cast<std::size_t>(static_cast<float>(count) *
-                                     static_cast<float>(px) / inner_w);
-        const std::size_t end = std::max(
-            begin + 1u,
-            static_cast<std::size_t>(static_cast<float>(count) *
-                                     static_cast<float>(px + 1) / inner_w));
-        float lo = 0.0f;
-        float hi = 0.0f;
-        for (std::size_t i = begin; i < end && i < count; ++i) {
-            hi = std::max(hi, peaks.max_data[i]);
-            lo = std::min(lo, peaks.min_data[i]);
+    const float ppb = arrangement.pixels_per_beat();
+    const double rate = clip.sample_rate > 0
+                            ? static_cast<double>(clip.sample_rate)
+                            : static_cast<double>(DEFAULT_SAMPLE_RATE);
+    const double seconds_per_beat = 60.0 / std::max(1.0, arrangement.tempo());
+    const double peaks_per_beat =
+        rate / static_cast<double>(PEAK_BLOCK_SIZE) * seconds_per_beat;
+    if (peaks_per_beat <= 0.0) return;
+
+    /* Peaks are indexed from the start of the source audio, so the clip's
+     * offset selects the first block and shifts the screen origin left. */
+    long long start_idx = static_cast<long long>(
+        std::floor(static_cast<double>(clip.offset_beats) * peaks_per_beat));
+    const long long visible = static_cast<long long>(
+                                  std::ceil(static_cast<double>(
+                                      clip.length_beats) * peaks_per_beat)) + 2;
+    long long end_idx = start_idx + visible;
+    if (start_idx < 0) start_idx = 0;
+    if (end_idx > static_cast<long long>(count))
+        end_idx = static_cast<long long>(count);
+    if (start_idx >= end_idx) return;
+
+    const double x_origin = static_cast<double>(x_start) -
+                            static_cast<double>(clip.offset_beats) * ppb;
+    const double px_per_peak = ppb / peaks_per_beat;
+    const int body_left = static_cast<int>(std::floor(r.x));
+    const int body_right = static_cast<int>(std::floor(r.x + r.w));
+    const float center_y = r.y + r.h * 0.5f;
+    const float amp = r.h * 0.45f;
+
+    int current_px = -10000;
+    float max_v = 0.0f;
+    float min_v = 0.0f;
+    for (long long k = start_idx; k <= end_idx; ++k) {
+        const double raw_x = x_origin + static_cast<double>(k) * px_per_peak;
+        int px = static_cast<int>(std::floor(raw_x));
+        if (k == start_idx && px < body_left) px = body_left;
+
+        if (px != current_px && current_px >= body_left) {
+            const float top = center_y + min_v;
+            const float height = std::max(1.0f, max_v - min_v);
+            renderer.rectf(rect(static_cast<float>(current_px),
+                                std::floor(top), 1.0f,
+                                std::ceil(height)), kThemeWaveform);
         }
-        const float top = center_y + lo * amp;
-        const float height = std::max(1.0f, (hi - lo) * amp);
-        renderer.rectf(rect(inner_x + static_cast<float>(px), top, 1.0f, height),
-                       kThemeWaveform);
+        if (px > body_right) break;
+
+        if (px >= body_left) {
+            float v_max = 0.0f;
+            float v_min = 0.0f;
+            if (k < end_idx) {
+                const std::size_t index = static_cast<std::size_t>(k);
+                v_max = peaks.max_data[index] * amp;
+                v_min = peaks.min_data[index] * amp;
+            }
+            if (px != current_px) {
+                current_px = px;
+                max_v = v_max;
+                min_v = v_min;
+            } else {
+                max_v = std::max(max_v, v_max);
+                min_v = std::min(min_v, v_min);
+            }
+        }
     }
 }
 
@@ -176,40 +216,40 @@ void draw_midi_notes(Renderer &renderer, const Clip &clip, const Rect &r) {
     if (clip.notes.empty() || r.h < 16.0f) return;
     const float total_ticks =
         std::max(1.0f, clip.length_beats * static_cast<float>(NW_MIDI_PPQ));
-    const float row_h = (r.h - 8.0f) / 61.0f;
+    const float row_h = (r.h - 12.0f) / 61.0f;
     for (const MidiNote &note : clip.notes) {
         int pitch = note.pitch < 36 ? 36 : (note.pitch > 96 ? 96 : note.pitch);
         const float nx = r.x + static_cast<float>(note.start_tick) / total_ticks * r.w;
         const float nw = std::max(1.0f, static_cast<float>(note.length_tick) /
                                             total_ticks * r.w);
         const float ny = r.y + 4.0f + static_cast<float>(96 - pitch) * row_h;
-        renderer.rectf(rect(nx, ny, nw, std::max(2.0f, row_h - 1.0f)),
+        renderer.rectf(rect(std::floor(nx), std::floor(ny), std::floor(nw),
+                            std::max(1.0f, std::floor(row_h))),
                        kThemeAccent);
     }
 }
 
-void draw_clip_body(Renderer &renderer, const Clip &clip, const Rect &r) {
+void draw_clip_body(Renderer &renderer, const Clip &clip,
+                    const Arrangement &arrangement, float x_start,
+                    const Rect &r) {
     const Color body = clip.selected ? kThemeClipSelected : kThemeClip;
     renderer.rectf(r, body);
 
     if (clip.kind == ClipKind::Midi) draw_midi_notes(renderer, clip, r);
-    else draw_waveform(renderer, clip, r);
+    else draw_waveform(renderer, clip, arrangement, x_start, r);
 
-    if (r.w > 44.0f && r.h > 20.0f) {
-        const char *label = clip.kind == ClipKind::Midi ? "MIDI" : "AUDIO";
-        renderer.text(r.x + 6.0f, r.y + 4.0f, label, kThemeText, FontId::Small);
-        hline(renderer, r.x + 1.0f, r.y + 19.0f, r.w - 2.0f, kThemeBgBorder);
-    }
-
-    if (r.w <= 9.0f) return;
+    if (r.w <= 4.0f) return;
     const Color handle =
         clip.selected ? kThemeHandleActive : kThemeClipHandle;
+    const float left = std::floor(r.x);
+    const float right = std::floor(r.x + r.w) - 1.0f;
+    const float bottom = std::floor(r.y + r.h);
     for (int i = 0; i < 9; ++i) {
         const float hh = static_cast<float>(9 - i);
-        renderer.rectf(rect(r.x + static_cast<float>(i),
-                            r.y + r.h - hh, 1.0f, hh), handle);
-        renderer.rectf(rect(r.x + r.w - 1.0f - static_cast<float>(i),
-                            r.y + r.h - hh, 1.0f, hh), handle);
+        renderer.rectf(rect(left + static_cast<float>(i), bottom - hh,
+                            1.0f, hh), handle);
+        renderer.rectf(rect(right - static_cast<float>(i), bottom - hh,
+                            1.0f, hh), handle);
     }
 }
 
@@ -218,23 +258,29 @@ void draw_clips(Renderer &renderer, const Arrangement &arrangement,
     const Rect &a = layout.arrange;
     const float ppb = arrangement.pixels_per_beat();
     if (ppb <= 0.0f) return;
-    const float step = arrangement.track_height();
+    const float scroll_y = arrangement.vertical_scroll();
 
     for (int i = 0; i < arrangement.clip_count(); ++i) {
         const Clip &clip = arrangement.clip(i);
         if (clip.track >= arrangement.track_count()) continue;
 
-        const float x = a.x + (clip.start_beat - arrangement.scroll_beats()) * ppb;
-        const float w = clip.length_beats * ppb;
-        const float y = a.y + static_cast<float>(clip.track) * step -
-                        arrangement.vertical_scroll() + 4.0f;
-        const float h = kTrackHeight - 8.0f;
-        if (x + w < a.x || x > a.x + a.w || y + h < a.y || y > a.y + a.h) continue;
+        const float x_raw =
+            a.x + (clip.start_beat - arrangement.scroll_beats()) * ppb;
+        const float x = std::floor(x_raw);
+        const float right = std::floor(x_raw + clip.length_beats * ppb);
+        const float w = right - x;
+        const float y = std::floor(a.y + arrangement.track_top(clip.track) -
+                                   scroll_y);
+        const float h = arrangement.track_height(clip.track);
+        if (x + w < a.x || x > a.x + a.w || y + h < a.y || y > a.y + a.h) {
+            continue;
+        }
 
         const float cx = std::max(x, a.x);
         const float cw = std::min(x + w, a.x + a.w) - cx;
         if (cw <= 1.0f) continue;
-        draw_clip_body(renderer, clip, rect(cx, y, cw, h));
+        draw_clip_body(renderer, clip, arrangement, x_raw,
+                       rect(cx, y, cw, h));
     }
 }
 
@@ -242,13 +288,24 @@ void draw_track_headers(Renderer &renderer, const Arrangement &arrangement,
                         const Layout &layout) {
     const Rect &t = layout.track_headers;
     fill(renderer, t, kThemeBgBase);
-    vline(renderer, t.x + t.w - 1.0f, t.y, t.h, kThemeBgBorder);
 
-    const float step = arrangement.track_height();
     const float scroll_y = arrangement.vertical_scroll();
     for (int i = 0; i < arrangement.track_count(); ++i) {
-        const float y = t.y + static_cast<float>(i) * step - scroll_y;
-        if (y + step <= t.y || y >= t.y + t.h) continue;
+        const float y = t.y + arrangement.track_top(i) - scroll_y;
+        const float h = arrangement.track_height(i);
+        if (y + h <= t.y || y >= t.y + t.h) continue;
+
+        bool has_selected_clip = false;
+        for (int c = 0; c < arrangement.clip_count() && !has_selected_clip; ++c) {
+            const Clip &clip = arrangement.clip(c);
+            has_selected_clip = clip.track == i && clip.selected;
+        }
+        const Color bg = arrangement.track(i).selected || has_selected_clip
+                             ? kThemeBgLight : kThemeBgBase;
+        const float visible_top = std::max(y, t.y);
+        const float visible_bottom = std::min(y + h, t.y + t.h);
+        fill(renderer, rect(t.x, visible_top, t.w,
+                            visible_bottom - visible_top), bg);
 
         std::string name = arrangement.track(i).name;
         if (name.size() > 14) name.resize(14);
@@ -256,7 +313,6 @@ void draw_track_headers(Renderer &renderer, const Arrangement &arrangement,
                       kThemeText, FontId::Small);
         renderer.text(t.x + 10.0f, y + 27.0f, "STEREO",
                       kThemeTextDim, FontId::Small);
-        hline(renderer, t.x, y + kTrackHeight, t.w, kThemeBgBorder);
     }
 }
 
@@ -264,30 +320,19 @@ void draw_master_strip(Renderer &renderer, const Layout &layout) {
     const Rect sidebar = rect(0.0f, layout.master.y,
                               layout.sidebar_width, layout.master.h);
     fill(renderer, sidebar, kThemeBgBase);
-    hline(renderer, 0.0f, layout.master.y,
-          static_cast<float>(layout.width), kThemeBgBorder);
-    vline(renderer, layout.sidebar_width - 1.0f, layout.master.y,
-          layout.master.h, kThemeBgBorder);
 
     fill(renderer, layout.master, kThemeBgMedium);
-    hline(renderer, layout.master.x, layout.master.y,
-          layout.master.w, kThemeBgBorder);
-    vline(renderer, layout.master.x, layout.master.y,
-          layout.master.h, kThemeBgBorder);
+    hline(renderer, 0.0f, layout.master.y,
+          static_cast<float>(layout.width), kThemeBgBorder, 2.0f);
 
-    renderer.text(12.0f, layout.master.y + 10.0f,
+    /* nw_text_at_f() insets legacy labels 4px horizontally and centers
+     * 16px text in a 22px box. */
+    renderer.text(16.0f, layout.master.y + 11.0f,
                   "Master", kThemeText, FontId::Small);
-    renderer.text(layout.master.x + 12.0f, layout.master.y + 10.0f,
-                  "MASTER", kThemeText, FontId::Medium);
-    renderer.text(layout.master.x + 12.0f, layout.master.y + 34.0f,
-                  "OUTPUT", kThemeTextDim, FontId::Small);
 
     fill(renderer, layout.hscrollbar, kThemeBgMedium);
-    hline(renderer, layout.hscrollbar.x, layout.hscrollbar.y,
-          layout.hscrollbar.w, kThemeBgBorder);
-    hline(renderer, layout.hscrollbar.x,
-          layout.hscrollbar.y + layout.hscrollbar.h - 1.0f,
-          layout.hscrollbar.w, kThemeBgBorder);
+    hline(renderer, layout.hscrollbar.x, layout.hscrollbar.y - 2.0f,
+          layout.hscrollbar.w, kThemeBgBorder, 2.0f);
 }
 
 } // namespace
@@ -316,6 +361,31 @@ std::uint64_t Arrangement::clip_id(int index) const {
     return clips_[static_cast<std::size_t>(index)].id;
 }
 
+bool Arrangement::track_collapsed(int index) const {
+    if (index < 0 || index >= track_count()) return false;
+    return tracks_[static_cast<std::size_t>(index)].collapsed;
+}
+
+float Arrangement::track_height(int index) const {
+    return track_collapsed(index) ? kTrackCollapsedHeight : kTrackHeight;
+}
+
+float Arrangement::track_top(int index) const {
+    float top = 0.0f;
+    for (int i = 0; i < index && i < track_count(); ++i) {
+        top += track_height(i) + kTrackSpacing;
+    }
+    return top;
+}
+
+float Arrangement::track_bottom(int index) const {
+    return track_top(index) + track_height(index);
+}
+
+float Arrangement::tracks_height() const {
+    return track_top(track_count());
+}
+
 double Arrangement::beat_from_time(double seconds) const {
     if (tempo_ <= 0.0 || seconds < 0.0) return 0.0;
     return seconds * tempo_ / 60.0;
@@ -332,8 +402,9 @@ void Arrangement::sync_from_project(const ProjectModel &project,
     tracks_.clear();
     clips_.clear();
     tempo_ = tempo > 0.0 ? tempo : DEFAULT_TEMPO;
+    time_signature_numerator_ = std::max(1, project.time_signature_numerator);
 
-    float max_end_beat = 64.0f;
+    float max_end_beat = 0.0f;
     for (std::size_t t = 0; t < project.tracks.size(); ++t) {
         const TrackModel &source = project.tracks[t];
         Track view;
@@ -344,6 +415,9 @@ void Arrangement::sync_from_project(const ProjectModel &project,
         view.color = kThemeClip;
         view.muted = source.muted;
         view.solo = source.solo;
+        view.collapsed = source.collapsed;
+        view.selected = selection.primary_track_id != kInvalidStableId &&
+                        source.id == selection.primary_track_id;
         tracks_.push_back(view);
 
         for (const ClipModel &clip : source.clips) {
@@ -355,6 +429,9 @@ void Arrangement::sync_from_project(const ProjectModel &project,
             item.length_beats = static_cast<float>(beat_from_time(clip.duration));
             item.offset_beats = static_cast<float>(beat_from_time(clip.offset));
             item.seed = static_cast<int>(clip.id & 0x7fffffffu);
+            item.sample_rate = clip.audio_sample_rate > 0
+                                   ? clip.audio_sample_rate
+                                   : DEFAULT_SAMPLE_RATE;
             item.selected = selection.contains(clip.id);
             item.peaks = clip.peaks;
             item.peaks_r = clip.peaks_r;
@@ -368,7 +445,8 @@ void Arrangement::sync_from_project(const ProjectModel &project,
     loop_start_beat_ = static_cast<float>(beat_from_time(project.loop.left));
     loop_end_beat_ = static_cast<float>(beat_from_time(project.loop.right));
 
-    total_beats_ = std::ceil(max_end_beat + 8.0f);
+    content_beats_ = std::max(8.0f, std::ceil(max_end_beat + 8.0f));
+    total_beats_ = std::max(64.0f, content_beats_);
     if (scroll_beats_ > total_beats_ - 4.0f) {
         scroll_beats_ = std::max(0.0f, total_beats_ - 4.0f);
     }
@@ -384,7 +462,7 @@ float Arrangement::visible_beats(int view_width) const {
 }
 
 float Arrangement::max_scroll_beats(int view_width) const {
-    return std::max(0.0f, total_beats() - visible_beats(view_width));
+    return std::max(0.0f, content_beats() - visible_beats(view_width));
 }
 
 void Arrangement::set_scroll_beats(float value) {
@@ -397,8 +475,7 @@ void Arrangement::set_vertical_scroll(float value, float view_height) {
 }
 
 float Arrangement::max_vertical_scroll(float view_height) const {
-    return std::max(0.0f, static_cast<float>(track_count()) * track_height() -
-                              view_height);
+    return std::max(0.0f, tracks_height() - view_height);
 }
 
 void Arrangement::clamp_scroll(int view_width, float view_height) {
@@ -413,14 +490,6 @@ void draw_static_scene(Renderer &renderer, const Arrangement &arrangement,
                         static_cast<float>(layout.height)), kThemeBgWindow);
 
     fill(renderer, layout.toolbar, kThemeBgBase);
-    hline(renderer, 0.0f, layout.toolbar.h - 1.0f,
-          layout.toolbar.w, kThemeBgBorder);
-
-    const float label_w = renderer.text_width("NEOWAVE", FontId::Small);
-    if (layout.toolbar.w > label_w + 20.0f) {
-        renderer.text(layout.toolbar.w - label_w - 12.0f, 22.0f,
-                      "NEOWAVE", kThemeTextDim, FontId::Small);
-    }
 
     draw_ruler(renderer, arrangement, layout);
 

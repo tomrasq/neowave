@@ -1,148 +1,106 @@
-# Neowave PoC
+# Neowave
 
-A fresh, small proof of concept for a future Neowave UI architecture.
+Neowave is a C++/C DAW shell with a retained OpenGL UI, a lock-free real-time
+audio core, a typed project model with legacy compatibility, and a headless
+editor/MIDI editor behind the UI.
 
-The goal is to test the performance-oriented direction without porting the old
-application:
+The earlier foundation work — typed JSON/WAV compatibility, immutable audio
+snapshots, stable-ID commands and history, MIDI timing, LV2 instruments, and
+offline bounce — is part of the application rather than a separate proof of
+concept.
 
-- C++ for the application and retained UI layer
-- C for the real-time audio state API
-- GLFW + OpenGL 2.1 for windowing and rendering
-- no UI toolkit, no microui, no Dear ImGui, no Nuklear
-- custom batched 2D renderer with a tiny built-in bitmap font
-- static arrangement layer cached in an FBO
-- live needle, meters, and clock drawn every frame at display rate
-- resizable main window with a 1680x940 default and a 640x360 minimum
-- typed C++ project model with stable IDs and old-project JSON/WAV compatibility
-- real-time C playback core with immutable snapshots and lock-free commands
-- retained editor core with stable-ID commands, history, and clipboard
+## Current application
 
-## What this PoC demonstrates
+### Production UI shell (Phases 5–6)
 
-The arrangement grid, clips, track headers, ruler, and panel chrome are built
-once into an offscreen texture. They are rebuilt only when something actually
-changes: resize, zoom, grid toggle, view mode, horizontal scroll, selection, or
-a committed clip edit.
+- Retained containers for canvas, sidebars, popups, and modal backdrops.
+- Retained button, toggle, radio, slider, text field, list, menu, popup, and
+  scrollbar widgets with mouse routing, focus, shortcuts, and drag capture.
+- Static arrangement layer cached in an FBO and rebuilt only when something
+  changes; playhead, meters, clock, buttons, and overlays draw every frame.
+- Theme colors, icons, and fonts load from the original asset set without
+  depending on the process CWD.
+- Ruler, track lanes, waveforms, loop shading, scroll, zoom, clip selection,
+  move, trim, split, duplicate, delete, grouping, clipboard, and undo/redo.
 
-The playhead needle, meters, clock, buttons, toggles, slider, radio group, and
-rubber-band rectangle are drawn as a small dynamic overlay every frame. The app
-does not skip frames; it draws less static content instead.
+### Dialogs, browser, FX, and MIDI editor (Phases 7–8)
 
-The widgets are retained: their state lives in `nw::UI` across frames, and the
-app re-declares their layout each frame. Hover, focus, press state, toggle
-values, slider values, and radio selection are owned by the UI object rather
-than reconstructed from scratch.
+- Main menu, save/open/export flows, delete confirmation, recent projects,
+  file browser, and WAV import.
+- FX rack, chain panel, parameter panel, LV2 plugin picker, and path controls.
+- Piano roll with C2–C7 range, select/pencil tools, snap, note creation, move,
+  resize, multi-note resize, velocity editing, editor-local clipboard/history,
+  context menu, bounce, and independent preview.
+
+See `docs/MIDI.md` for MIDI semantics and validation cases.
+
+### Parity, profiling, and cleanup (Phase 9)
+
+- Nine headless test targets, including `phase9-tests` for project round trips,
+  JSON v1/v2 and invalid-JSON handling, WAV export, MIDI chunk/rate timing, and
+  undo/redo history with stable IDs and edit flags.
+- Allocation-free, lock-free UI-thread profiler with file or stderr output.
+- Read-only Python tools for performance-log and golden-screenshot comparison.
+- Environment hooks equivalent to the old `NEOWAVE_TEST_*` debug flags.
 
 ## Build
 
 GLFW headers and libraries are expected to be installed system-wide. This
-project links directly with `-lglfw` because `pkg-config glfw3` is not
-available in this environment.
+project links directly with `-lglfw` because `pkg-config glfw3` is not available
+in this environment.
 
 ```sh
 make
-./neowave-poc
-./neowave-poc /path/to/project.nw
+./neowave-poc [project.nw]
 make test
 ./project-dump /path/to/project.nw
 ```
 
-The main window opens at the old 1680x940 size, but it can now be resized down
-to 640x360. The cached static layer is rebuilt on resize.
+The executable is still named `neowave-poc` for compatibility. It opens at
+1680x940 with an empty project, matching the legacy application's startup view;
+set `NEOWAVE_TEST_DEMO=1` to populate the demo arrangement. It can be resized
+down to 640x360, and the static arrangement cache is rebuilt on resize. If FBO
+extensions are unavailable, the app prints a warning and redraws the static
+layer every frame.
 
-## Compatibility phase
+## Testing
 
-Phase 1 adds a typed, UI-owned project model and headless compatibility tools.
-It reads old v1/v2 `project.json` files, MIDI notes, clip WAVs, FX port values,
-loop settings, master settings, and `%20` atom paths. Saving writes the old v2
-format with newly timestamped clip WAV names.
+```sh
+make test
+./phase9-tests
+```
 
-The audio-real-time boundary is described in `include/audio/protocol.h`: the UI
-owns the model, audio receives immutable snapshots and small value-type
-commands, and neither side uses locks or allocates in the audio callback.
+`make test` runs `phase1-tests` through `phase9-tests`. The suites are
+headless: they do not require a display, JACK, or a GUI plugin host. Phase 9
+uses `/tmp/opencode/neowave-phase9-<pid>` for all fixture writes and removes it
+on exit.
 
-`make test` loads the three frozen reference projects, checks normalized
-values, and verifies a save/reload round trip. Set `NW_OLD_PROJECTS` to point
-the tests at a different copy of the reference projects.
+Useful fixture overrides:
 
-## Real-time playback phase
+- `NW_OLD_PROJECTS` — root of the frozen legacy project folders.
+- `NW_MIDI_TEST_PROJECT` — path to the `polysynth` MIDI fixture.
+- `NW_ASSET_DIR` — asset root for fonts, icons, and theme data.
 
-Phase 2 adds a C audio core that renders from immutable `NwRtProject`
-snapshots. The UI keeps the typed model, builds a snapshot, publishes it, and
-reclaims retired snapshots only after the audio thread has rendered a later
-generation. Transport, track mix, master volume, tempo, and time signature
-changes travel through a bounded SPSC command ring. The audio callback does not
-allocate, lock, or touch C++ objects.
+See `docs/TESTING.md` for the full target list, application debug hooks,
+profiling instructions, and screenshot comparison commands.
 
-`nw_audio_create()` prefers JACK and falls back to a manual render backend when
-no server is available. With JACK, two output ports are registered and the
-process callback renders directly. Without JACK, `nw_audio_update(dt)` drives
-the same renderer from the UI loop. `nw_audio_create_offline()` always uses the
-manual backend and is used by the deterministic tests.
+## Profiling and visual comparison
 
-The core supports sample-accurate transport and loop wrap, audio clip fades,
-mono/stereo playback, pan, mute/solo, master gain, and MIDI note event
-generation with held-note counts and panic on transport reset. Ruler scrubbing
-uses a non-rewinding transport seek command, and structural edits use a
-voice-flush command that stops held notes without moving the clock. Meters and
-transport state are published back to the UI through a seqlock-protected
-`NwAudioSnapshot`. Recording and live inputs remain deferred; LV2 instruments
-and offline bounce are added in Phase 4.
+```sh
+NW_PROFILE=1 NW_PROFILE_LOG=/tmp/opencode/perf.log ./neowave-poc
+python3 tools/compare_perf.py baseline.log candidate.log \
+  --metric avg_us --fail-over-pct 10
 
-When `./neowave-poc` is started without a path, it publishes a small generated
-sine-wave demo project so playback and meters can be exercised immediately.
-Passing an old project path loads it through the Phase 1 compatibility loader
-and publishes that project instead.
+NEOWAVE_SCREENSHOT=/tmp/opencode/frame.ppm NEOWAVE_SCREENSHOT_FRAME=3 \
+  ./neowave-poc
+python3 tools/compare_screenshots.py golden.ppm /tmp/opencode/frame.ppm
+```
 
-`phase2-tests` covers transport advance/reset/seek, voice flush, snapshots,
-audio clip mixing, fades, mute, loop repeat, MIDI timing, and publishing a
-loaded reference project. It is included in `make test`.
-
-## Retained editor phase
-
-Phase 3 adds a headless `nw::Editor` between the retained UI and the typed
-project model. All identity is by stable ID: selection, history batches,
-clipboard entries, and drag state never store raw pointers or array indexes.
-Commands are value-type batches with before/after geometry or mix state, so
-undo/redo belongs to the editor instance rather than global state.
-
-The editor supports click and rubber-band selection, group expansion, clip move
-and left/right trim, grid snapping (bypass with `Alt`), nudge, delete,
-duplicate, split at the playhead, copy/cut/paste, undo/redo, and mix/loop/tempo
-edits. Audio is republished once per committed edit, not for every mouse-move
-sample; selection-only changes only dirty the static arrangement layer.
-Structural edits also enqueue a voice flush. Recording, live inputs, LV2/FX
-editing, MIDI note editing, file import UI, and OS clipboard integration remain
-deferred.
-
-`phase3-tests` covers snapping, multi-clip move clamping, trim limits, history,
-split, clipboard, group selection, nudge, and edit flags. It is included in
-`make test`.
-
-## MIDI engine phase
-
-Phase 4 adds allocation-free MIDI collection at the runtime sample rate,
-per-track held-note counts, and ordered panic events for edit/reset/loop wrap.
-The LV2 host uses lilv only: instances are created on the UI thread and cached
-by stable track ID/chain signature, while the audio callback only calls a
-plain C process function with pre-bound ports and atom buffers. Instruments
-receive note events and panic through an `atom:Sequence`.
-
-`midi-test.nw` loads and plays through its `polysynth` instrument in
-`phase4-tests`, which also checks loop-wrap panic delivery and a non-silent
-stereo result. Preview mode is intentionally omitted; the normal transport
-keeps running while the MIDI editor is open.
-
-Bounce renders the selected MIDI clip through its track's FX chain on a
-separate offline engine, in 512-frame blocks with a fresh instrument state.
-Rendering stops after the source length plus roughly 100 ms of -90 dBFS
-silence, capped at a 30 s tail, and inserts a new stereo `CLIP_AUDIO` directly
-after the source clip as an undoable editor command. `B` triggers it from the
-app; mixer, master FX, and loop points are not part of the bounce.
-
-`phase4-tests` covers MIDI timing, held notes, overlap, panic ordering, runtime
-rate republishing, LV2 playback, loop-wrap panic, and stereo bounce with
-undo/redo. It is included in `make test`.
+The profiler is enabled only with `NW_PROFILE` set to a non-zero value; sampling
+uses a fixed table with no locks or heap allocations and is intended for the UI
+thread. `perf_dump()` writes one line per key to `NW_PROFILE_LOG`, or to stderr
+when no log path is set. Screenshot runs reset the cursor to the origin so
+captured frames do not depend on leftover hover state.
 
 ## Controls
 
@@ -154,55 +112,59 @@ undo/redo. It is included in `make test`.
 - drag on empty arrange space — rubber-band selection
 - drag the ruler — seek transport
 - `Ctrl/Cmd+Z` — undo; `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` — redo
+- Main menu (`☰`) — Save, Save As, Open, Export, Undo, Redo, Exit
 - `Ctrl/Cmd+A/C/X/V/D` — select all, copy, cut, paste, duplicate
 - `Delete` / `Backspace` — delete selection
 - `S` — split selection at the playhead
 - `G` — toggle snapping
 - `B` — bounce selected MIDI clip to a new stereo audio clip
-- `GRID`, `SNAP`, `UNDO`, `REDO`, `DUPLICATE` buttons — panel actions
+- `GRID`, `SNAP`, `DUPLICATE` buttons — panel actions
 - `ZOOM` slider — rebuild static layer at a new zoom level
 - `WAVE` / `BLOCK` / `NOTES` radio group — switch clip rendering mode
 
-If FBO extensions are unavailable, the app prints a warning and falls back to
-redrawing the static layer every frame. The rest of the PoC still works.
+Recording and live inputs remain outside the current scope.
 
 ## Layout
 
 ```text
-include/audio/engine.h     C real-time engine API
-include/audio/protocol.h   UI/audio command and snapshot protocol
-include/audio/rt_snapshot.h immutable C POD render snapshot
-include/audio/project_bridge.h UI-owned snapshot publisher
-include/audio/midi_core.h  allocation-free MIDI batch and held-note API
-include/audio/fx_runtime.h C-facing LV2 runtime API
-include/audio/midi_bounce.h offline MIDI render API
-src/audio/engine.c         transport, mixing, MIDI, JACK/manual backends
-src/audio/midi_core.c      MIDI collection and ordered panic events
-src/audio/project_bridge.cpp builds and retires render snapshots
-src/audio/fx_runtime.cpp   lilv host with cached instances and atom ports
-src/audio/midi_bounce.cpp  offline clip render and tail detection
+include/audio/             real-time engine, protocol, snapshots, MIDI, LV2 APIs
+src/audio/                 C engine, MIDI batches, project bridge, bounce, LV2 host
 include/core/json.h        small C++ JSON parser/writer
+include/core/perf.h        UI-thread profiler API
 src/core/json.cpp          JSON parser/writer implementation
-include/render/            renderer and FBO cache headers
-src/render/                batched GL_QUADS renderer and bitmap font
-include/ui/                retained UI, layout, and overlay headers
-src/ui/                    UI widgets, layout, and dynamic overlay
-include/model/             typed project model and arrangement model
+src/core/perf.cpp          fixed-table profiler implementation
+include/model/             typed project and arrangement models
 src/model/                 model helpers and static arrangement scene
-include/editor/            retained editor core header
-src/editor/                selection, commands, history, and clipboard
-include/io/                WAV and old-project I/O headers
+include/editor/            retained editor and MIDI editor APIs
+src/editor/                selection, commands, history, clipboard, note editing
+include/io/                WAV and legacy project I/O headers
 src/io/                    WAV reader/writer and project JSON loader/saver
+include/render/            renderer, FBO cache, and asset headers
+src/render/                batched renderer, bitmap font, FBO cache, asset lookup
+include/ui/                retained UI, layout, theme, and overlay headers
+src/ui/                    widgets, layout, theme, and dynamic overlay
 tools/project_dump.cpp     deterministic headless project dump
+tools/compare_perf.py      NW_PROFILE log comparison
+tools/compare_screenshots.py binary PPM golden-image comparison
 tests/phase1_tests.cpp     compatibility and round-trip checks
 tests/phase2_tests.cpp     real-time core checks
 tests/phase3_tests.cpp     retained editor core checks
 tests/phase4_tests.cpp     MIDI, LV2, and bounce checks
+tests/phase5_tests.cpp     UI shell and widget checks
+tests/phase6_tests.cpp     arrangement UI checks
+tests/phase7_tests.cpp     dialogs, browser, and FX UI checks
+tests/phase8_tests.cpp     MIDI editor checks
+tests/phase9_tests.cpp     parity, export, timing, and history checks
+docs/MIDI.md               MIDI semantics and validation cases
+docs/TESTING.md            tests, env hooks, profiling, screenshots
 src/main.cpp               GLFW loop and composition
 ```
 
-This is deliberately not the complete Neowave application yet. Phase 1 focuses
-on compatibility and model structure, Phase 2 on the real-time playback core,
-Phase 3 on the retained editor layer, and Phase 4 on MIDI/LV2 and bounce.
-Recording, live inputs, FX editing, note editing, import UI, and OS clipboard
-integration come later.
+## Legacy repository
+
+`/home/tomrasq/dev/neowave.old` is intentionally preserved as the frozen
+reference implementation and fixture source. **Do not delete or archive it.**
+The automated tests read its projects by default; it remains available for
+compatibility validation and reference material. Use `NW_OLD_PROJECTS` or
+`NW_MIDI_TEST_PROJECT` to point tests at a copy when an isolated fixture tree is
+needed.

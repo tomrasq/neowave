@@ -23,11 +23,14 @@ Layout compute_layout(int width, int height) {
     const float master_y = scroll_y - kMasterStripMargin - kMasterStripHeight;
     const float arrange_bottom = master_y - kMasterStripMargin;
     const float content_h = std::max(0.0f, arrange_bottom - content_y);
-    const float content_w = std::max(1.0f, w - sidebar - meter_w);
+    const float content_w = std::max(0.0f, w - sidebar);
+    /* The ruler stops at the meter column, but the arrangement, master strip
+     * and scrollbar run to the window edge underneath the meter overlay. */
+    const float ruler_w = std::max(0.0f, content_w - meter_w);
 
     layout.toolbar = rect(0.0f, 0.0f, w, transport_h);
     layout.corner = rect(0.0f, transport_h, sidebar, ruler_h);
-    layout.ruler = rect(sidebar, transport_h, content_w, ruler_h);
+    layout.ruler = rect(sidebar, transport_h, ruler_w, ruler_h);
     layout.track_headers = rect(0.0f, content_y, sidebar, content_h);
     layout.arrange = rect(sidebar, content_y, content_w, content_h);
     layout.master = rect(sidebar, master_y, content_w, kMasterStripHeight);

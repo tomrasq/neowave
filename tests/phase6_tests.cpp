@@ -104,6 +104,30 @@ void test_arrangement_sync_and_loop() {
     CHECK(!arrangement.loop_enabled());
 }
 
+void test_track_geometry_and_time_signature() {
+    ProjectModel project = make_test_project();
+    project.time_signature_numerator = 3;
+    project.tracks[1].collapsed = true;
+    EditorSelection selection;
+    selection.primary_track_id = project.tracks[1].id;
+
+    Arrangement arrangement;
+    arrangement.sync_from_project(project, selection, project.tempo);
+
+    CHECK_EQ(arrangement.time_signature_numerator(), 3);
+    CHECK(arrangement.track_collapsed(1));
+    CHECK(!arrangement.track_collapsed(0));
+    CHECK_EQ(arrangement.track_height(), 148);
+    CHECK_NEAR(arrangement.track_height(0), 148.0f, 0.001f);
+    CHECK_NEAR(arrangement.track_height(1), kTrackCollapsedHeight, 0.001f);
+    CHECK_NEAR(arrangement.track_top(0), 0.0f, 0.001f);
+    CHECK_NEAR(arrangement.track_top(1), 152.0f, 0.001f);
+    CHECK_NEAR(arrangement.track_bottom(1), 228.0f, 0.001f);
+    CHECK_NEAR(arrangement.track_top(2), 232.0f, 0.001f);
+    CHECK_NEAR(arrangement.tracks_height(), 536.0f, 0.001f);
+    CHECK(arrangement.track(1).selected);
+}
+
 void test_scroll_bounds() {
     ProjectModel project = make_test_project();
     EditorSelection selection;
@@ -112,21 +136,24 @@ void test_scroll_bounds() {
 
     const float view_width = 500.0f;
     const float view_height = 200.0f;
-    CHECK_NEAR(arrangement.max_vertical_scroll(view_height), 392.0f, 0.001f);
+    /* Track rows include 4px spacing below each track, collapsed or not. */
+    CHECK_NEAR(arrangement.max_vertical_scroll(view_height), 408.0f, 0.001f);
     arrangement.set_vertical_scroll(-20.0f, view_height);
     CHECK_NEAR(arrangement.vertical_scroll(), 0.0f, 0.001f);
     arrangement.set_vertical_scroll(1000.0f, view_height);
-    CHECK_NEAR(arrangement.vertical_scroll(), 392.0f, 0.001f);
+    CHECK_NEAR(arrangement.vertical_scroll(), 408.0f, 0.001f);
 
     arrangement.set_pixels_per_beat(50.0f);
     CHECK_NEAR(arrangement.visible_beats(static_cast<int>(view_width)), 10.0f,
                0.001f);
     arrangement.set_scroll_beats(999.0f);
-    CHECK_NEAR(arrangement.scroll_beats(), 68.0f, 0.001f);
+    CHECK_NEAR(arrangement.scroll_beats(), 60.0f, 0.001f);
 
     arrangement.clamp_scroll(static_cast<int>(view_width), view_height);
-    CHECK_NEAR(arrangement.scroll_beats(), 62.0f, 0.001f);
-    CHECK_NEAR(arrangement.vertical_scroll(), 392.0f, 0.001f);
+    /* Legacy scroll bounds follow project content (24 beats here), not the
+     * full 64-beat grid extent. */
+    CHECK_NEAR(arrangement.scroll_beats(), 14.0f, 0.001f);
+    CHECK_NEAR(arrangement.vertical_scroll(), 408.0f, 0.001f);
 }
 
 void test_clamp_rect() {
@@ -177,6 +204,7 @@ void test_zoom_anchor_math() {
 
 int main() {
     test_arrangement_sync_and_loop();
+    test_track_geometry_and_time_signature();
     test_scroll_bounds();
     test_clamp_rect();
     test_zoom_anchor_math();

@@ -511,6 +511,11 @@ int Renderer::lastVertexCount() const {
 void Renderer::flush() {
     if (batches_.empty()) return;
 
+    /* Static layers and the live overlay both use the legacy palette's
+     * translucent colors, so keep blending explicit for every batch. */
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_COLOR_ARRAY);
 

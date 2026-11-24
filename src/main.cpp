@@ -11,11 +11,13 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "audio/engine.h"
 #include "audio/fx_runtime.h"
 #include "audio/project_bridge.h"
+#include "core/perf.h"
 #include "editor/editor.h"
 #include "editor/midi_editor.h"
 #include "io/project_io.h"
@@ -135,8 +137,19 @@ struct App {
     int fb_width = 0;
     int fb_height = 0;
     double last_time = 0.0;
+    unsigned long frame = 0;
     bool prev_mouse_down = false;
     bool static_dirty = true;
+
+    /* Display clock: extrapolate between audio snapshot publications so the
+     * needle moves on the UI's wall clock instead of stepping per JACK block. */
+    NwAudioSnapshot clock_snapshot{};
+    bool clock_primed = false;
+    bool clock_playing = false;
+    double clock_base_time = 0.0;
+    double clock_base_wall = 0.0;
+    double display_time = 0.0;
+    std::vector<std::pair<float, float>> test_clicks;
     bool recording = false;
     bool ruler_scrubbing = false;
     bool rubber_band_pressed = false;
@@ -159,7 +172,7 @@ struct App {
     FxUiState fx;
     MidiUiState midi_ui;
     std::vector<FxPluginDesc> plugins;
-    bool metronome = false;
+    bool metronome = true;
     std::string status;
     double status_until = 0.0;
     StableId delete_track_id = kInvalidStableId;
@@ -220,9 +233,12 @@ ClipModel make_demo_midi_clip(ProjectModel *project, double start,
     return clip;
 }
 
-ProjectModel make_demo_project() {
-    ProjectModel project;
-    project.tempo = 120.0;
+ProjectModel make_empty_project() {
+    return ProjectModel{};
+}
+
+void populate_demo_project(ProjectModel &project) {
+    if (!project.tracks.empty()) return;
     project.loop.enabled = true;
     project.loop.left = 0.0;
     project.loop.right = 8.0;
@@ -243,7 +259,6 @@ ProjectModel make_demo_project() {
         }
         project.tracks.push_back(track);
     }
-    return project;
 }
 
 App *app_from_window(GLFWwindow *window) {
@@ -292,6 +307,67 @@ bool point_in(const Rect &r, float x, float y) {
 
 float clampf(float value, float low, float high) {
     return std::max(low, std::min(high, value));
+}
+
+/* The audio engine publishes a snapshot once per render period. Extrapolating
+ * from that snapshot on the UI's wall clock removes the visible stepping that
+ * made the needle feel slow, without adding easing or touching the audio thread.
+ * Large disagreements are treated as seeks, loop wraps, or stalls and snap. */
+double display_time_from_snapshot(App &app, const NwAudioSnapshot &snapshot,
+                                  double now) {
+    const bool playing = snapshot.playing;
+    const bool was_playing = app.clock_playing;
+    const bool changed = !app.clock_primed ||
+                         playing != app.clock_playing ||
+                         snapshot.generation != app.clock_snapshot.generation ||
+                         snapshot.transport_frame != app.clock_snapshot.transport_frame;
+
+    if (changed) {
+        double predicted = app.clock_base_time;
+        if (app.clock_primed && was_playing) {
+            predicted += now - app.clock_base_wall;
+        }
+        if (predicted < 0.0) predicted = 0.0;
+
+        const double observed = snapshot.transport_time;
+        const bool large_jump = std::fabs(observed - predicted) > 0.25;
+        const bool out_of_sync = observed < predicted - 0.02 ||
+                                 observed > predicted + 0.02;
+        if (!app.clock_primed || playing != was_playing || large_jump ||
+            out_of_sync || !playing) {
+            app.clock_base_time = observed;
+            app.clock_base_wall = now;
+        }
+        app.clock_snapshot = snapshot;
+        app.clock_primed = true;
+        app.clock_playing = playing;
+    }
+
+    double result = app.clock_base_time;
+    if (playing) result += now - app.clock_base_wall;
+    result = std::max(0.0, result);
+    app.display_time = result;
+    return result;
+}
+
+/* Page the timeline instead of nudging it every frame: one scroll event moves
+ * the needle from the 95% edge back to 70%, mirroring the legacy behaviour
+ * while keeping the cached static FBO valid for many frames at a time. */
+void autoscroll_to_playhead(App &app, double display_time) {
+    const Rect &a = app.layout.arrange;
+    const float ppb = app.arrangement.pixels_per_beat();
+    const float visible = app.arrangement.visible_beats(static_cast<int>(a.w));
+    if (ppb <= 0.0f || visible <= 0.0f || a.w <= 0.0f) return;
+
+    const float beat = static_cast<float>(app.arrangement.beat_from_time(display_time));
+    const float needle_x = a.x + (beat - app.arrangement.scroll_beats()) * ppb;
+    if (needle_x <= a.x + a.w * 0.95f) return;
+
+    const float target = beat - visible * 0.70f;
+    if (target <= app.arrangement.scroll_beats()) return;
+    app.arrangement.set_scroll_beats(target);
+    app.arrangement.clamp_scroll(static_cast<int>(a.w), a.h);
+    app.static_dirty = true;
 }
 
 constexpr float kMinVolumeDb = -60.0f;
@@ -978,11 +1054,18 @@ int track_at_y(const App &app, float y, bool clamp_to_view) {
     const Rect &a = app.layout.arrange;
     if (!clamp_to_view && (y < a.y || y > a.y + a.h)) return -1;
     const float cy = clamp_to_view ? clampf(y, a.y, a.y + a.h - 1.0f) : y;
-    const int index = static_cast<int>(std::floor(
-        (cy - a.y + app.arrangement.vertical_scroll()) /
-        app.arrangement.track_height()));
-    if (index < 0 || index >= app.arrangement.track_count()) return -1;
-    return index;
+    const float local_y = cy - a.y + app.arrangement.vertical_scroll();
+
+    const int count = app.arrangement.track_count();
+    for (int i = 0; i < count; ++i) {
+        const float top = app.arrangement.track_top(i);
+        const float bottom = app.arrangement.track_bottom(i);
+        if (local_y >= top && local_y < bottom) return i;
+        /* The four-pixel inter-track gap belongs to the row above it. */
+        if (local_y < top) return i > 0 ? i - 1 : 0;
+    }
+    if (clamp_to_view && count > 0) return count - 1;
+    return -1;
 }
 
 ClipHit hit_test_clip(const App &app, float x, float y) {
@@ -1295,6 +1378,10 @@ void bind_ui_shortcuts(App &app) {
     ui.bind_shortcut("edit.snap", UiKey::G, 0, [&app]() {
         app.editor->snap().enabled = !app.editor->snap().enabled;
     });
+    ui.bind_shortcut("view.grid", UiKey::G, kUiModShift, [&app]() {
+        app.arrangement.set_grid_visible(!app.arrangement.grid_visible());
+        app.static_dirty = true;
+    });
     ui.bind_shortcut("edit.bounce", UiKey::B, 0, [&app]() {
         cancel_active_gestures(app);
         std::string error;
@@ -1454,10 +1541,32 @@ FxPluginGrid fx_plugin_grid(const App &app) {
     return grid;
 }
 
+Rect ruler_scroll_button_rect(const App &app, bool right) {
+    constexpr float kButton = 28.0f;
+    const float y = app.layout.ruler.y + 6.0f;
+    if (!right) {
+        return rect(app.layout.ruler.x - kButton - 10.0f, y,
+                    kButton, kButton);
+    }
+    return rect(app.layout.toolbar.w - 10.0f - kButton, y,
+                kButton, kButton);
+}
+
+void scroll_ruler_page(App &app, bool right) {
+    const float page = app.arrangement.visible_beats(
+                           static_cast<int>(app.layout.ruler.w)) *
+                       0.5f;
+    const float direction = right ? 1.0f : -1.0f;
+    app.arrangement.set_scroll_beats(app.arrangement.scroll_beats() +
+                                     direction * page);
+    app.arrangement.clamp_scroll(static_cast<int>(app.layout.arrange.w),
+                                 app.layout.arrange.h);
+    app.static_dirty = true;
+}
+
 void declare_ui(App &app) {
     UI &ui = app.ui;
     Arrangement &arr = app.arrangement;
-    Editor &editor = *app.editor;
     const Rect &toolbar = app.layout.toolbar;
     const Rect &master = app.layout.master;
 
@@ -1467,7 +1576,6 @@ void declare_ui(App &app) {
 
     const Rect &headers = app.layout.track_headers;
     const float sidebar_w = headers.w;
-    const float track_step = arr.track_height();
     const std::vector<std::string> input_sources = {
         "<Select Input>", "Input 1", "Input 2", "Input 3", "Bus 1",
     };
@@ -1475,12 +1583,15 @@ void declare_ui(App &app) {
     ui.begin_layer(UiLayer::Sidebar);
     for (int i = 0; i < arr.track_count(); ++i) {
         const StableId track_id = arr.track_id(i);
-        const float row_y = headers.y + static_cast<float>(i) * track_step -
+        const float row_h_full = arr.track_height(i);
+        const float row_y = headers.y + arr.track_top(i) -
                             arr.vertical_scroll();
-        if (row_y + track_step <= headers.y ||
+        if (row_y + row_h_full <= headers.y ||
             row_y >= headers.y + headers.h) continue;
-        const float row_h = std::min(track_step, headers.y + headers.h - row_y);
+        const float row_h =
+            std::min(row_h_full, headers.y + headers.h - row_y);
         if (row_h < 24.0f) continue;
+        const bool collapsed = arr.track_collapsed(i);
 
         TrackModel *track = find_track_model(app, track_id);
         if (!track) continue;
@@ -1496,6 +1607,21 @@ void declare_ui(App &app) {
         const std::string input_list_id = "track.input.list." + key;
         const std::string pan_id = "track.pan." + key;
         const std::string vol_id = "track.vol." + key;
+        const std::string collapse_id = "track.collapse." + key;
+
+        ui.icon_button(collapse_id.c_str(),
+                       collapsed ? IconId::Expanded : IconId::Collapsed,
+                       rect(headers.x + 12.0f, row_y + row_h - 12.0f,
+                            12.0f, 12.0f),
+                       [&app, track_id](Widget &) {
+                           TrackModel *model = find_track_model(app, track_id);
+                           if (!model) return;
+                           model->collapsed = !model->collapsed;
+                           publish_project(app);
+                       });
+        if (Widget *widget = ui.find(collapse_id.c_str())) {
+            widget->icon_size = 10;
+        }
 
         const float button_size = 22.0f;
         const float button_gap = 5.0f;
@@ -1566,7 +1692,7 @@ void declare_ui(App &app) {
                 });
         }
 
-        if (row_h >= 80.0f && sidebar_w >= 150.0f) {
+        if (!collapsed && row_h >= 80.0f && sidebar_w >= 150.0f) {
             const std::string display = track->input_source_name.empty()
                 ? "<Select Input>" : track->input_source_name;
             ui.menu(input_id.c_str(), display.c_str(),
@@ -1607,29 +1733,35 @@ void declare_ui(App &app) {
             }
         }
 
-        if (row_h >= 110.0f && sidebar_w >= 150.0f) {
+        if (sidebar_w >= 150.0f) {
             const float control_x = headers.x + 12.0f;
             const float control_w = sidebar_w - 24.0f;
-            ui.slider(pan_id.c_str(), "Pan",
-                      rect(control_x, row_y + row_h - 52.0f, control_w, 12.0f),
-                      -1.0f, 1.0f, track->pan,
-                      [&app, track_id](Widget &widget) {
-                          TrackModel *model = find_track_model(app, track_id);
-                          if (!model) return;
-                          TrackMix mix = track_mix_of(*model);
-                          mix.pan = widget.value;
-                          set_track_mix(app, track_id, mix);
-                      }, true, 2);
-            ui.slider(vol_id.c_str(), "Vol",
-                      rect(control_x, row_y + row_h - 30.0f, control_w, 12.0f),
-                      kMinVolumeDb, kMaxVolumeDb, gain_to_db(track->volume),
-                      [&app, track_id](Widget &widget) {
-                          TrackModel *model = find_track_model(app, track_id);
-                          if (!model) return;
-                          TrackMix mix = track_mix_of(*model);
-                          mix.volume = db_to_gain(widget.value);
-                          set_track_mix(app, track_id, mix);
-                      }, true, 1);
+            if (!collapsed && row_h >= 110.0f) {
+                ui.slider(pan_id.c_str(), "Pan",
+                          rect(control_x, row_y + row_h - 52.0f,
+                               control_w, 12.0f),
+                          -1.0f, 1.0f, track->pan,
+                          [&app, track_id](Widget &widget) {
+                              TrackModel *model = find_track_model(app, track_id);
+                              if (!model) return;
+                              TrackMix mix = track_mix_of(*model);
+                              mix.pan = widget.value;
+                              set_track_mix(app, track_id, mix);
+                          }, true, 2);
+            }
+            if (row_h >= (collapsed ? 60.0f : 110.0f)) {
+                ui.slider(vol_id.c_str(), "Vol",
+                          rect(control_x, row_y + row_h - 30.0f,
+                               control_w, 12.0f),
+                          kMinVolumeDb, kMaxVolumeDb, gain_to_db(track->volume),
+                          [&app, track_id](Widget &widget) {
+                              TrackModel *model = find_track_model(app, track_id);
+                              if (!model) return;
+                              TrackMix mix = track_mix_of(*model);
+                              mix.volume = db_to_gain(widget.value);
+                              set_track_mix(app, track_id, mix);
+                          }, true, 1);
+            }
         }
     }
 
@@ -1648,8 +1780,8 @@ void declare_ui(App &app) {
                       app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
                   });
         ui.slider(master_vol_id.c_str(), "Vol",
-                  rect(headers.x + 12.0f, master.y + 42.0f,
-                       sidebar_w - 24.0f, 20.0f),
+                  rect(headers.x + 12.0f, master.y + master.h - 26.0f,
+                       sidebar_w - 24.0f, 14.0f),
                   kMinVolumeDb, kMaxVolumeDb,
                   gain_to_db(app.project.master.volume),
                   [&app](Widget &widget) {
@@ -1659,8 +1791,8 @@ void declare_ui(App &app) {
 
     const Rect &hs = app.layout.hscrollbar;
     const float scroll_max = arr.max_scroll_beats(static_cast<int>(hs.w));
-    const float visible_ratio = arr.total_beats() > 0.0f
-        ? arr.visible_beats(static_cast<int>(hs.w)) / arr.total_beats()
+    const float visible_ratio = arr.content_beats() > 0.0f
+        ? arr.visible_beats(static_cast<int>(hs.w)) / arr.content_beats()
         : 1.0f;
     ui.scrollbar("arrange.hscroll", hs, arr.scroll_beats(), 0.0f, scroll_max,
                  false,
@@ -1671,69 +1803,89 @@ void declare_ui(App &app) {
     ui.end_layer();
 
     const bool playing = nw_audio_playing(app.audio) != 0;
-    const float icon_size = 30.0f;
-    const float icon_y = toolbar.y + (toolbar.h - icon_size) * 0.5f;
-    const float icon_gap = 4.0f;
-    float x = 10.0f;
+    const float button_y = toolbar.y + 10.0f;
+    const float button_h = 40.0f;
+    constexpr float kMediaIcon = 14.0f;
+    constexpr float kControlIcon = 20.0f;
+    constexpr float kStandardIcon = 16.0f;
 
-    auto add_transport_icon = [&](const char *id, IconId icon, bool active,
+    auto add_transport_icon = [&](const char *id, IconId icon, float ix,
+                                  float iw, float glyph, bool active,
                                   Color active_color,
                                   std::function<void(Widget &)> on_change) {
-        ui.icon_button(id, icon, rect(x, icon_y, icon_size, icon_size),
+        ui.icon_button(id, icon, rect(ix, button_y, iw, button_h),
                        std::move(on_change));
         if (Widget *widget = ui.find(id)) {
             widget->value_bool = active;
             widget->active_color = active_color;
-            widget->icon_size = 16;
+            widget->icon_size = static_cast<int>(glyph);
         }
-        x += icon_size + icon_gap;
     };
 
-    add_transport_icon("app.menu", IconId::Menu, ui.popup_open("app.menu"),
-                       kThemeAccentBlue, [&app](Widget &) {
+    add_transport_icon("app.menu", IconId::Menu, 10.0f, 40.0f,
+                       kControlIcon, ui.popup_open("app.menu"),
+                       c255(225, 230, 242, 128), [&app](Widget &) {
                            const bool was_open = app.ui.popup_open("app.menu");
                            app.ui.close_all_popups();
                            if (!was_open) {
-                               app.ui.open_popup(
-                                   "app.menu",
-                                   rect(10.0f, app.layout.toolbar.h,
-                                        190.0f, 148.0f),
-                                   false);
+                               app.ui.open_popup("app.menu",
+                                                 rect(10.0f, 54.0f,
+                                                      190.0f, 218.0f),
+                                                 false);
                            }
                        });
-    add_transport_icon("transport.play", IconId::Play, playing,
-                       kThemeAccentGreen, [&app](Widget &) {
+
+    const float gap = 4.0f;
+    const float wide = 76.0f;
+    const float small = 60.0f;
+    float x = 66.0f;
+    add_transport_icon("transport.play", IconId::Play, x, wide,
+                       kMediaIcon, playing, kThemeAccentGreen,
+                       [&app](Widget &) {
                            const bool next = nw_audio_playing(app.audio) == 0;
                            nw_audio_set_playing(app.audio, next ? 1 : 0);
                        });
-    add_transport_icon("transport.loop", IconId::Loop,
-                       app.project.loop.enabled, kThemeAccentBlue,
-                       [&app](Widget &widget) {
+    add_transport_icon("transport.loop", IconId::Loop, x + wide + gap,
+                       wide, kStandardIcon, app.project.loop.enabled,
+                       kThemeAccentBlue, [&app](Widget &) {
                            LoopRegion next = app.project.loop;
-                           next.enabled = widget.value_bool;
+                           next.enabled = !app.project.loop.enabled;
+                           if (next.enabled && !(next.right > next.left)) {
+                               const double visible =
+                                   app.arrangement.time_from_beat(
+                                       app.arrangement.scroll_beats());
+                               next.left = std::max(0.0, visible);
+                               next.right = next.left + 4.0;
+                           }
                            apply_edit_flags(app, app.editor->set_loop(next));
                        });
-    add_transport_icon("transport.stop", IconId::Stop, false, kThemeAccent,
-                       [&app](Widget &) {
+    add_transport_icon("transport.stop", IconId::Stop,
+                       x + 2.0f * (wide + gap), wide, kMediaIcon, false,
+                       kThemeAccent, [&app](Widget &) {
                            nw_audio_set_playing(app.audio, 0);
                            nw_audio_reset(app.audio);
                        });
-    add_transport_icon("transport.record", IconId::Record, app.recording,
-                       kThemeAccentRed, [&app](Widget &) {
+    add_transport_icon("transport.record", IconId::Record,
+                       x + 3.0f * (wide + gap), wide, kMediaIcon,
+                       app.recording, kThemeAccentRed, [&app](Widget &) {
                            app.recording = !app.recording;
                        });
-    add_transport_icon("track.add", IconId::AddTrack, false, kThemeAccentGreen,
+    const float add_track_x = x + 4.0f * (wide + gap);
+    const float metronome_x = add_track_x + small + gap;
+    const float tempo_x = metronome_x + small + gap;
+    add_transport_icon("track.add", IconId::AddTrack, add_track_x, small,
+                       kControlIcon, false, kThemeAccentGreen,
                        [&app](Widget &) { add_track_now(app); });
     add_transport_icon("transport.metronome", IconId::Metronome,
-                       app.metronome, kThemeAccentBlue,
-                       [&app](Widget &widget) {
-                           app.metronome = widget.value_bool;
+                       metronome_x, small, kControlIcon, app.metronome,
+                       kThemeAccent, [&app](Widget &) {
+                           app.metronome = !app.metronome;
                        });
 
     char tempo_buf[32];
     std::snprintf(tempo_buf, sizeof(tempo_buf), "%.3f", app.project.tempo);
     ui.text_field("transport.tempo", tempo_buf,
-                  rect(x, icon_y + 3.0f, 64.0f, icon_size - 6.0f),
+                  rect(tempo_x, button_y, 90.0f, button_h),
                   [&app](Widget &widget) {
                       if (widget.activation != 1) return;
                       const double tempo = std::strtod(widget.text.c_str(), nullptr);
@@ -1741,28 +1893,40 @@ void declare_ui(App &app) {
                           apply_edit_flags(app, app.editor->set_tempo(tempo));
                       }
                   });
-    x += 68.0f;
+    if (Widget *widget = ui.find("transport.tempo")) {
+        widget->medium_bg = true;
+        widget->center_text = true;
+    }
 
-    add_transport_icon("files.toggle", IconId::Files, app.files.open,
-                       kThemeAccentBlue, [&app](Widget &) {
-                           toggle_file_browser(app);
-                       });
+    add_transport_icon("files.toggle", IconId::Files,
+                       toolbar.w - 50.0f, 40.0f, kStandardIcon,
+                       app.files.open, kThemeAccentBlue,
+                       [&app](Widget &) { toggle_file_browser(app); });
 
-    if (toolbar.w > 900.0f) {
-        ui.button("undo", "UNDO", rect(x, icon_y, 58.0f, icon_size),
-                  [&app](Widget &) { apply_edit_flags(app, app.editor->undo()); });
-        x += 62.0f;
-        ui.button("redo", "REDO", rect(x, icon_y, 58.0f, icon_size),
-                  [&app](Widget &) { apply_edit_flags(app, app.editor->redo()); });
-        if (Widget *widget = ui.find("undo")) widget->enabled = editor.can_undo();
-        if (Widget *widget = ui.find("redo")) widget->enabled = editor.can_redo();
+    ui.icon_button("ruler.scroll.left", IconId::ArrowLeft,
+                   ruler_scroll_button_rect(app, false), [&app](Widget &) {
+                       scroll_ruler_page(app, false);
+                   });
+    ui.icon_button("ruler.scroll.right", IconId::ArrowRight,
+                   ruler_scroll_button_rect(app, true), [&app](Widget &) {
+                       scroll_ruler_page(app, true);
+                   });
+    if (Widget *widget = ui.find("ruler.scroll.left")) {
+        widget->icon_size = 10;
+        widget->value_bool = true;
+        widget->active_color = c255(214, 220, 234);
+    }
+    if (Widget *widget = ui.find("ruler.scroll.right")) {
+        widget->icon_size = 10;
+        widget->value_bool = true;
+        widget->active_color = c255(214, 220, 234);
     }
 
     if (ui.popup_open("app.menu")) {
-        const Rect menu = rect(10.0f, toolbar.h, 190.0f, 148.0f);
+        const Rect menu = rect(10.0f, 54.0f, 190.0f, 218.0f);
         ui.begin_popup("app.menu", menu);
         ui.custom("app.menu.bg", menu, [](Renderer &renderer, const Rect &r) {
-            renderer.rectf(r, kThemeBgLight);
+            renderer.rectf(r, kThemeDropdownBg);
             renderer.rectf(rect(r.x, r.y, r.w, 1.0f), kThemeBgBorder);
             renderer.rectf(rect(r.x, r.y + r.h - 1.0f, r.w, 1.0f),
                            kThemeBgBorder);
@@ -1770,12 +1934,15 @@ void declare_ui(App &app) {
             renderer.rectf(rect(r.x + r.w - 1.0f, r.y, 1.0f, r.h),
                            kThemeBgBorder);
         });
-        const char *labels[] = {"Save Project", "Save Project As...",
-                                "Open Project", "Export Mixdown", "Exit"};
-        for (int i = 0; i < 5; ++i) {
-            ui.button(("menu.item." + std::to_string(i)).c_str(), labels[i],
-                      rect(menu.x + 4.0f, menu.y + 4.0f + 28.0f * i,
-                           menu.w - 8.0f, 24.0f),
+        const char *labels[] = {
+            "Save Project", "Save Project As...", "Open Project",
+            "Export Mixdown", "Undo", "Redo", "Exit",
+        };
+        for (int i = 0; i < 7; ++i) {
+            const std::string id = "menu.item." + std::to_string(i);
+            ui.button(id.c_str(), labels[i],
+                      rect(menu.x + 6.0f, menu.y + 6.0f + 30.0f * i,
+                           menu.w - 12.0f, 26.0f),
                       [&app, i](Widget &) {
                           app.ui.close_popup("app.menu");
                           switch (i) {
@@ -1790,6 +1957,14 @@ void declare_ui(App &app) {
                               open_project_popup(app, ProjectPopupMode::Export);
                               break;
                           case 4:
+                              cancel_active_gestures(app);
+                              apply_edit_flags(app, app.editor->undo());
+                              break;
+                          case 5:
+                              cancel_active_gestures(app);
+                              apply_edit_flags(app, app.editor->redo());
+                              break;
+                          case 6:
                               if (app.window) {
                                   glfwSetWindowShouldClose(app.window, GLFW_TRUE);
                               }
@@ -1797,6 +1972,12 @@ void declare_ui(App &app) {
                           default: break;
                           }
                       });
+            if (Widget *widget = ui.find(id.c_str())) {
+                widget->transparent = true;
+                widget->align_left = true;
+                if (i == 4) widget->enabled = app.editor->can_undo();
+                if (i == 5) widget->enabled = app.editor->can_redo();
+            }
         }
         ui.end_popup();
     }
@@ -2269,20 +2450,6 @@ void declare_ui(App &app) {
         if (Widget *widget = ui.find("status.toast")) widget->enabled = false;
     }
 
-    const float master_y = master.y + 14.0f;
-    const float toggle_w = 56.0f;
-    const float toggle_x = master.x + 96.0f;
-    ui.toggle("grid", "GRID", rect(toggle_x, master_y, toggle_w, 24.0f),
-              arr.grid_visible(), [&app](Widget &widget) {
-                  app.arrangement.set_grid_visible(widget.value_bool);
-                  app.static_dirty = true;
-              });
-    ui.toggle("snap", "SNAP",
-              rect(toggle_x + toggle_w + 6.0f, master_y, toggle_w, 24.0f),
-              editor.snap().enabled, [&app](Widget &widget) {
-                  app.editor->snap().enabled = widget.value_bool;
-              });
-
     if (ui.popup_open("midi.context") &&
         (!app.midi || !app.midi->is_open())) {
         const float popup_w = 190.0f;
@@ -2407,7 +2574,11 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
                              float mouse_y, bool mouse_down, bool clicked,
                              bool released) {
     Editor &editor = *app.editor;
-    const bool over_ruler = point_in(app.layout.ruler, mouse_x, mouse_y);
+    const bool over_ruler_button =
+        point_in(ruler_scroll_button_rect(app, false), mouse_x, mouse_y) ||
+        point_in(ruler_scroll_button_rect(app, true), mouse_x, mouse_y);
+    const bool over_ruler =
+        !over_ruler_button && point_in(app.layout.ruler, mouse_x, mouse_y);
     const bool over_arrange = point_in(app.layout.arrange, mouse_x, mouse_y);
     const bool additive =
         glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
@@ -2549,7 +2720,7 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
                 point_in(app->layout.track_headers, fx, fy))) {
         arr.set_vertical_scroll(
             arr.vertical_scroll() +
-                static_cast<float>(yoffset) * arr.track_height() * 0.5f,
+                static_cast<float>(yoffset) * arr.track_height(0) * 0.5f,
             a.h);
     } else {
         return;
@@ -2557,6 +2728,28 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
 
     arr.clamp_scroll(static_cast<int>(a.w), a.h);
     app->static_dirty = true;
+}
+
+void write_ppm_screenshot(const char *path, int width, int height) {
+    if (!path || path[0] == '\0' || width <= 0 || height <= 0) return;
+
+    std::vector<unsigned char> pixels(
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+
+    FILE *file = std::fopen(path, "wb");
+    if (!file) {
+        std::fprintf(stderr, "Could not write screenshot: %s\n", path);
+        return;
+    }
+    std::fprintf(file, "P6\n%d %d\n255\n", width, height);
+    const std::size_t row_bytes = static_cast<std::size_t>(width) * 3u;
+    for (int y = height - 1; y >= 0; --y) {
+        std::fwrite(pixels.data() + static_cast<std::size_t>(y) * row_bytes,
+                    1, row_bytes, file);
+    }
+    std::fclose(file);
 }
 
 } // namespace
@@ -2598,11 +2791,12 @@ int main(int argc, char **argv) {
         } else {
             std::fprintf(stderr, "Could not load %s: %s\n", argv[1],
                          error.c_str());
-            app.project = make_demo_project();
+            app.project = make_empty_project();
         }
     } else {
-        app.project = make_demo_project();
+        app.project = make_empty_project();
     }
+    if (std::getenv("NEOWAVE_TEST_DEMO")) populate_demo_project(app.project);
 
     app.editor = std::make_unique<Editor>(&app.project);
     app.midi = std::make_unique<MidiEditor>(&app.project);
@@ -2647,8 +2841,145 @@ int main(int argc, char **argv) {
     setup_projection(app.fb_width, app.fb_height);
     app.last_time = glfwGetTime();
 
+    /* Legacy-compatible debug hooks. They run after the layout is valid so
+     * popups and preset MIDI edits can use real frame coordinates. */
+    if (const char *tracks = std::getenv("NEOWAVE_TEST_TRACKS")) {
+        const int count = std::atoi(tracks);
+        for (int i = 0; i < count && i < MAX_TRACKS; ++i) add_track_now(app);
+    }
+
+    if (const char *fx = std::getenv("NEOWAVE_TEST_FX")) {
+        if (app.project.tracks.empty()) add_track_now(app);
+        if (!app.project.tracks.empty()) {
+            app.fx.open = true;
+            app.fx.master = false;
+            app.fx.track = app.project.tracks.front().id;
+            app.fx.plugin_scroll = 0;
+            const std::string uri =
+                std::strcmp(fx, "polysynth") == 0
+                    ? "https://grumpydog.dev/plugins/polysynth" : fx;
+            add_fx(app, uri);
+            std::vector<FxEntry> *chain =
+                fx_chain_for(app, false, app.fx.track);
+            if (chain && !chain->empty()) {
+                chain->front().enabled = true;
+                find_track_model(app, app.fx.track)->selected_fx_index = 0;
+                publish_project(app);
+            }
+            app.ui.close_all_popups();
+            app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
+        }
+    }
+
+    if (const char *midi_mode = std::getenv("NEOWAVE_TEST_MIDI")) {
+        StableId track_id = kInvalidStableId;
+        StableId clip_id = kInvalidStableId;
+        for (const TrackModel &track : app.project.tracks) {
+            for (const ClipModel &clip : track.clips) {
+                if (clip.kind == ClipKind::Midi) {
+                    track_id = track.id;
+                    clip_id = clip.id;
+                    break;
+                }
+            }
+            if (clip_id != kInvalidStableId) break;
+        }
+        if (clip_id == kInvalidStableId && !app.project.tracks.empty()) {
+            ClipModel clip = make_demo_midi_clip(&app.project, 0.0, 4.0);
+            clip_id = clip.id;
+            track_id = app.project.tracks.front().id;
+            std::string error;
+            apply_edit_flags(app, app.editor->add_clip(track_id, clip, &error));
+            if (!error.empty()) {
+                std::fprintf(stderr, "MIDI test clip failed: %s\n", error.c_str());
+            }
+        }
+        if (clip_id != kInvalidStableId) {
+            app.midi_ui.context_track_id = track_id;
+            app.midi_ui.context_clip_id = clip_id;
+            app.midi_ui.context_time = 0.0;
+            if (std::strcmp(midi_mode, "menu") == 0) {
+                const float x = static_cast<float>(app.fb_width) * 0.35f;
+                const float y = static_cast<float>(app.fb_height) * 0.45f;
+                app.midi_ui.context_x = x;
+                app.midi_ui.context_y = y;
+                app.ui.open_popup("midi.context",
+                                  rect(x, y, 190.0f, 84.0f), false);
+            } else if (std::strcmp(midi_mode, "bounce") == 0) {
+                bounce_midi_context_clip(app);
+            } else {
+                open_midi_editor(app, track_id, clip_id);
+                if (std::getenv("NEOWAVE_TEST_PREVIEW")) {
+                    start_midi_preview(app);
+                }
+                if (const char *seek = std::getenv("NEOWAVE_TEST_SEEK")) {
+                    float sx = 0.0f;
+                    float sy = 0.0f;
+                    if (std::sscanf(seek, "%f,%f", &sx, &sy) == 2) {
+                        handle_midi_input_result(app, app.midi->mouse_down(sx, sy));
+                        handle_midi_input_result(app, app.midi->mouse_up(sx, sy));
+                    }
+                }
+                if (const char *hover = std::getenv("NEOWAVE_TEST_HOVER")) {
+                    float hx = 0.0f;
+                    float hy = 0.0f;
+                    if (std::sscanf(hover, "%f,%f", &hx, &hy) == 2) {
+                        handle_midi_input_result(app, app.midi->mouse_move(hx, hy));
+                        glfwSetCursorPos(window, hx, hy);
+                    }
+                }
+            }
+        }
+    }
+
+    if (const char *clicks = std::getenv("NEOWAVE_TEST_CLICK")) {
+        float v[16] = {};
+        const int n = std::sscanf(clicks,
+                                  "%f,%f,%f,%f,%f,%f,%f,%f,"
+                                  "%f,%f,%f,%f,%f,%f,%f,%f",
+                                  &v[0], &v[1], &v[2], &v[3],
+                                  &v[4], &v[5], &v[6], &v[7],
+                                  &v[8], &v[9], &v[10], &v[11],
+                                  &v[12], &v[13], &v[14], &v[15]);
+        const int pairs = std::min(n / 2, 8);
+        app.test_clicks.reserve(static_cast<std::size_t>(pairs));
+        for (int i = 0; i < pairs; ++i) {
+            app.test_clicks.emplace_back(v[i * 2], v[i * 2 + 1]);
+        }
+    }
+
+    if (std::getenv("NEOWAVE_TEST_FILES")) toggle_file_browser(app);
+
+    const char *screenshot_path = std::getenv("NEOWAVE_SCREENSHOT");
+    const char *screenshot_frame_env = std::getenv("NEOWAVE_SCREENSHOT_FRAME");
+    const unsigned long screenshot_frame = screenshot_frame_env
+        ? static_cast<unsigned long>(std::max(0, std::atoi(screenshot_frame_env)))
+        : 3UL;
+    if (screenshot_path) {
+        /* Screenshot runs must not inherit hover state from the desktop
+         * cursor position left over from earlier interactive sessions. */
+        glfwSetCursorPos(window, 0.0, 0.0);
+    }
+
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
         glfwPollEvents();
+        ++app.frame;
+
+        bool synthetic_click = false;
+        float synthetic_x = 0.0f;
+        float synthetic_y = 0.0f;
+        bool synthetic_down = false;
+        for (std::size_t i = 0; i < app.test_clicks.size(); ++i) {
+            const unsigned long press_frame = 8UL +
+                static_cast<unsigned long>(i) * 12UL;
+            const unsigned long release_frame = press_frame + 2UL;
+            if (app.frame < press_frame || app.frame > release_frame) continue;
+            synthetic_click = true;
+            synthetic_x = app.test_clicks[i].first;
+            synthetic_y = app.test_clicks[i].second;
+            synthetic_down = app.frame < release_frame;
+            break;
+        }
 
         int fb_width = 0;
         int fb_height = 0;
@@ -2670,13 +3001,23 @@ int main(int argc, char **argv) {
         if (dt < 0.0) dt = 0.0;
         if (dt > 0.1) dt = 0.1;
 
+        nw::perf_begin_sample();
         nw_audio_update(app.audio, dt);
         if (app.bridge) app.bridge->reclaim();
+        nw::perf_end_sample("publish");
 
+        nw::perf_begin_sample();
         if (app.midi && app.midi->is_open()) {
             app.midi->layout(app.fb_width, app.fb_height);
             app.midi->ease_scroll();
         }
+        nw::perf_end_sample("midi_editor");
+
+        NwAudioSnapshot snapshot{};
+        nw_audio_snapshot(app.audio, &snapshot);
+        const bool playing = snapshot.playing;
+        const double playhead_time =
+            display_time_from_snapshot(app, snapshot, now);
 
         int window_width = 0;
         int window_height = 0;
@@ -2691,11 +3032,16 @@ int main(int argc, char **argv) {
         double mouse_x = 0.0;
         double mouse_y = 0.0;
         glfwGetCursorPos(window, &mouse_x, &mouse_y);
-        const float frame_x = static_cast<float>(mouse_x) * sx;
-        const float frame_y = static_cast<float>(mouse_y) * sy;
+        float frame_x = static_cast<float>(mouse_x) * sx;
+        float frame_y = static_cast<float>(mouse_y) * sy;
+        if (synthetic_click) {
+            frame_x = synthetic_x;
+            frame_y = synthetic_y;
+        }
 
-        const bool mouse_down =
+        bool mouse_down =
             glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        if (synthetic_click) mouse_down = synthetic_down;
         const bool clicked = mouse_down && !app.prev_mouse_down;
         const bool released = !mouse_down && app.prev_mouse_down;
 
@@ -2726,6 +3072,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        nw::perf_begin_sample();
         app.ui.begin(frame_x, frame_y, mouse_down, clicked, released);
         declare_ui(app);
         app.ui.end();
@@ -2742,13 +3089,19 @@ int main(int argc, char **argv) {
         } else {
             app.midi_ui.velocity_focused = false;
         }
+        nw::perf_end_sample("ui");
 
         if (!app.ui.any_popup_open()) {
             handle_arrange_gestures(app, window, frame_x, frame_y,
                                     mouse_down, clicked, released);
+            if (playing && !app.editor->dragging() && !app.ruler_scrubbing) {
+                autoscroll_to_playhead(app, playhead_time);
+            }
         }
 
+        nw::perf_begin_sample();
         if (app.static_dirty) rebuild_static_layer(app);
+        nw::perf_end_sample("static_rebuild");
 
         setup_projection(app.fb_width, app.fb_height);
         glClearColor(kThemeBgWindow.r, kThemeBgWindow.g,
@@ -2769,15 +3122,18 @@ int main(int argc, char **argv) {
         float meter_r = 0.0f;
         nw_audio_meters(app.audio, &meter_l, &meter_r);
 
-        const double playhead_time = nw_audio_time(app.audio);
-        const bool playing = nw_audio_playing(app.audio) != 0;
-
+        nw::perf_begin_sample();
         app.renderer.begin();
         draw_overlay(app.renderer, app.layout, app.arrangement, app.overlay,
                      playhead_time, meter_l, meter_r,
                      static_cast<float>(dt), playing);
         app.ui.draw(app.renderer);
         app.renderer.flush();
+        nw::perf_end_sample("frame");
+
+        if (screenshot_path && app.frame == screenshot_frame) {
+            write_ppm_screenshot(screenshot_path, app.fb_width, app.fb_height);
+        }
 
         glfwSwapBuffers(window);
         app.prev_mouse_down = mouse_down;
@@ -2789,6 +3145,7 @@ int main(int argc, char **argv) {
     app.bridge.reset();
     app.fbo.destroy();
     app.renderer.cleanup();
+    nw::perf_dump();
     glfwDestroyWindow(window);
     glfwTerminate();
     return EXIT_SUCCESS;

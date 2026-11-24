@@ -20,6 +20,8 @@ struct Track {
     Color color{};
     bool muted = false;
     bool solo = false;
+    bool collapsed = false;
+    bool selected = false;
 };
 
 struct Clip {
@@ -30,6 +32,7 @@ struct Clip {
     float length_beats = 4.0f;
     float offset_beats = 0.0f;
     int seed = 0;
+    int sample_rate = DEFAULT_SAMPLE_RATE;
     bool selected = false;
 
     /* Copied from the immutable project model when the static layer is built,
@@ -80,14 +83,29 @@ public:
     void set_view_mode(int value) { view_mode_ = value; }
 
     float total_beats() const { return total_beats_; }
+    /* Timeline length used for scroll bounds: the legacy app sizes the
+     * scrollbar from project content, while the grid still spans the view. */
+    float content_beats() const { return content_beats_; }
+    int time_signature_numerator() const { return time_signature_numerator_; }
+
+    /* Kept for compatibility: the default, uncollapsed track height. */
     float track_height() const { return kTrackHeight; }
+    bool track_collapsed(int index) const;
+    float track_height(int index) const;
+    /* Vertical offsets relative to the top of the arrange viewport. */
+    float track_top(int index) const;
+    float track_bottom(int index) const;
+    float tracks_height() const;
 
 private:
     std::vector<Track> tracks_;
     std::vector<Clip> clips_;
     double tempo_ = DEFAULT_TEMPO;
+    int time_signature_numerator_ = DEFAULT_TIME_SIGNATURE_NUMERATOR;
     float total_beats_ = 64.0f;
-    float pixels_per_beat_ = 100.0f;
+    float content_beats_ = 8.0f;
+    /* Legacy defaults: 200 px/s at 0.3 zoom and 110 BPM. */
+    float pixels_per_beat_ = 32.727272f;
     float scroll_beats_ = 0.0f;
     float vertical_scroll_ = 0.0f;
     bool loop_enabled_ = false;
