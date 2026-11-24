@@ -265,6 +265,21 @@ void test_ui_popups_and_shortcuts() {
     ui.close_top_popup();
     CHECK(!ui.popup_open("menu"));
 
+    /* A menu owns its popup id, but the selector itself must remain
+     * hittable while the popup is closed. */
+    ui.begin(50.0f, 20.0f, true, true, false);
+    ui.menu("input", "Input", rect(10.0f, 10.0f, 80.0f, 24.0f),
+            "input.popup");
+    ui.end();
+    ui.begin(50.0f, 20.0f, false, false, true);
+    ui.menu("input", "Input", rect(10.0f, 10.0f, 80.0f, 24.0f),
+            "input.popup");
+    ui.end();
+    CHECK(ui.popup_open("input.popup"));
+
+    ui.close_top_popup();
+    CHECK(!ui.popup_open("input.popup"));
+
     ui.open_popup("modal", rect(0.0f, 0.0f, 200.0f, 200.0f), true);
     CHECK(ui.any_modal_popup());
     ui.close_popup("modal");
@@ -339,6 +354,50 @@ void test_ui_compact_widgets() {
     CHECK_NEAR(ui.find("scroll")->visible_ratio, 1.0f, 0.0001f);
 }
 
+void test_ui_list_selection() {
+    UI ui;
+    int selected = 0;
+    int selections = 0;
+    auto declare = [&]() {
+        ui.set_screen_rect(rect(0.0f, 0.0f, 800.0f, 600.0f));
+        ui.list("items", {"ALPHA", "BETA", "GAMMA"}, selected,
+                rect(220.0f, 20.0f, 140.0f, 66.0f),
+                [&](Widget &widget) {
+                    selected = widget.selected_item;
+                    ++selections;
+                });
+        ui.end();
+    };
+
+    ui.begin(0.0f, 0.0f, false, false, false);
+    declare();
+    CHECK_EQ(selected, 0);
+    CHECK_EQ(selections, 0);
+
+    UiInput press;
+    press.mouse_x = 230.0f;
+    /* Second row: the list starts at y=20 with 22px rows. */
+    press.mouse_y = 43.0f;
+    press.mouse_clicked = true;
+    press.mouse_down = true;
+    ui.inject_mouse(press);
+    ui.begin(0.0f, 0.0f, false, false, false);
+    declare();
+    CHECK(ui.dragging("items"));
+
+    UiInput release = press;
+    release.mouse_clicked = false;
+    release.mouse_down = false;
+    release.mouse_released = true;
+    ui.inject_mouse(release);
+    ui.begin(0.0f, 0.0f, false, false, false);
+    declare();
+
+    CHECK_EQ(selected, 1);
+    CHECK_EQ(selections, 1);
+    CHECK(!ui.dragging("items"));
+}
+
 void test_asset_resolution() {
     CHECK(!asset_root().empty());
     CHECK(asset_exists("icon_atlas.rgba"));
@@ -353,6 +412,7 @@ int main() {
     test_theme_constants();
     test_layout();
     test_ui_focus_and_dirty();
+    test_ui_list_selection();
     test_ui_text_input();
     test_ui_popups_and_shortcuts();
     test_ui_slider_drag();

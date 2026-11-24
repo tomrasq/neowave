@@ -1295,6 +1295,81 @@ void test_midi_editor_history() {
     editor.close();
 }
 
+void test_audio_recording_capture() {
+    NwAudioEngine *engine = nw_audio_create_offline();
+    CHECK(engine != nullptr);
+    if (!engine) return;
+
+    nw_audio_set_sample_rate(engine, 48000);
+    float warmup[8] = {0};
+    nw_audio_render(engine, warmup, warmup, 8);
+
+    AudioBridge bridge(engine);
+    ProjectModel project;
+    project.tempo = 120.0;
+    project.time_signature_numerator = 4;
+    project.time_signature_denominator = 4;
+
+    constexpr std::size_t kFrames = 4096;
+    TrackModel source_track;
+    source_track.id = project.allocate_id();
+    ClipModel source_clip;
+    source_clip.id = project.allocate_id();
+    source_clip.kind = ClipKind::Audio;
+    source_clip.start_time = 0.0;
+    source_clip.duration = static_cast<double>(kFrames) / 48000.0;
+    source_clip.active_length = static_cast<std::int64_t>(kFrames);
+    source_clip.audio_sample_rate = 48000;
+    source_clip.audio_channels = 1;
+    source_clip.audio_left.resize(kFrames);
+    for (std::size_t i = 0; i < kFrames; ++i) {
+        source_clip.audio_left[i] =
+            0.25f * std::sin(2.0 * 3.141592653589793 * 220.0 *
+                             static_cast<double>(i) / 48000.0);
+    }
+    source_track.clips.push_back(source_clip);
+    project.tracks.push_back(source_track);
+
+    TrackModel record_track;
+    record_track.id = project.allocate_id();
+    record_track.record_armed = true;
+    project.tracks.push_back(record_track);
+
+    std::string error;
+    CHECK(bridge.publish(project, &error));
+    CHECK(error.empty());
+
+    const uint64_t ids[] = {record_track.id};
+    CHECK(nw_audio_prepare_capture(engine, ids, 1));
+    nw_audio_set_recording(engine, 1);
+    nw_audio_render(engine, nullptr, nullptr, 0);
+    CHECK(nw_audio_recording(engine));
+    nw_audio_set_playing(engine, 1);
+    nw_audio_render(engine, nullptr, nullptr, 0);
+
+    std::vector<float> rendered_l(kFrames, 0.0f);
+    std::vector<float> rendered_r(kFrames, 0.0f);
+    nw_audio_render(engine, rendered_l.data(), rendered_r.data(),
+                    static_cast<std::uint32_t>(kFrames));
+
+    std::vector<float> captured_l(kFrames, 0.0f);
+    std::vector<float> captured_r(kFrames, 0.0f);
+    const std::uint32_t captured = nw_audio_read_capture(
+        engine, record_track.id, captured_l.data(), captured_r.data(),
+        static_cast<std::uint32_t>(kFrames));
+    CHECK_EQ(captured, kFrames);
+    CHECK_NEAR(captured_l[128], rendered_l[128], 1e-6);
+    CHECK_NEAR(captured_r[128], rendered_r[128], 1e-6);
+    CHECK(captured_l[128] != 0.0f);
+
+    nw_audio_set_recording(engine, 0);
+    nw_audio_render(engine, nullptr, nullptr, 0);
+    CHECK(!nw_audio_recording(engine));
+
+    bridge.unpublish();
+    nw_audio_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -1303,6 +1378,7 @@ int main() {
     test_json_v1_v2(temp);
     test_wav_export(temp);
     test_midi_timing();
+    test_audio_recording_capture();
     test_editor_history();
     test_midi_editor_history();
 

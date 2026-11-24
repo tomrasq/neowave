@@ -29,6 +29,14 @@ typedef struct NwFxChainSpec {
     uint32_t count;
 } NwFxChainSpec;
 
+#define NW_FX_MAX_SCALE_POINTS 8
+#define NW_FX_MAX_SCALE_LABEL 32
+
+typedef struct NwFxScalePoint {
+    float value;
+    char label[NW_FX_MAX_SCALE_LABEL];
+} NwFxScalePoint;
+
 typedef struct NwFxControlInfo {
     char symbol[128];
     char name[128];
@@ -36,6 +44,11 @@ typedef struct NwFxControlInfo {
     float max_value;
     float default_value;
     bool is_trigger;
+    bool is_toggled;
+    bool is_logarithmic;
+    float step_value;
+    uint32_t scale_point_count;
+    NwFxScalePoint scale_points[NW_FX_MAX_SCALE_POINTS];
 } NwFxControlInfo;
 
 typedef struct NwFxPluginInfo {

@@ -32,6 +32,13 @@ enum class UiLayer {
     Popup = 100,
 };
 
+/* Legacy popup surfaces: dropdown menus use the raised button colour, while
+ * full panels (FX rack, dialogs) use the window colour with no 1px border. */
+enum class PopupSurface {
+    Dropdown,
+    Panel,
+};
+
 enum class UiKey {
     Unknown = 0,
     Space = 32,
@@ -119,6 +126,9 @@ struct Widget {
     /* Old-style menu rows paint no button face and align their label left. */
     bool transparent = false;
     bool align_left = false;
+    /* Legacy labels outside panels use the medium font and dim text colour. */
+    FontId font = FontId::Small;
+    Color text_color = kThemeText;
 
     /* Legacy text-field styling: medium recessed background, centered text. */
     bool medium_bg = false;
@@ -138,6 +148,9 @@ struct Widget {
     bool compact = false;
     bool vertical_slider = false;
     int precision = 2;
+    /* FX faders can request logarithmic travel and integer steps. */
+    bool logarithmic = false;
+    float step_value = 0.0f;
     int list_scroll = 0;
 
     std::function<void(Widget &)> on_change;
@@ -172,7 +185,8 @@ public:
     Widget &vslider(const char *id, const char *label, Rect r,
                     float min_value, float max_value, float initial,
                     std::function<void(Widget &)> on_change = {},
-                    int precision = 2);
+                    int precision = 2, bool logarithmic = false,
+                    float step_value = 0.0f);
     Widget &text_field(const char *id, const char *initial, Rect r,
                        std::function<void(Widget &)> on_change = {});
     Widget &list(const char *id, const std::vector<std::string> &items,
@@ -201,10 +215,12 @@ public:
 
     void begin_layer(UiLayer layer);
     void end_layer();
-    bool begin_popup(const char *id, Rect r, bool modal = false);
+    bool begin_popup(const char *id, Rect r, bool modal = false,
+                     PopupSurface surface = PopupSurface::Dropdown);
     void end_popup();
 
-    void open_popup(const char *id, Rect r, bool modal = false);
+    void open_popup(const char *id, Rect r, bool modal = false,
+                    PopupSurface surface = PopupSurface::Dropdown);
     void close_popup(const char *id);
     void close_top_popup();
     void close_all_popups();
@@ -240,6 +256,7 @@ private:
         std::string id;
         Rect rect{};
         bool modal = false;
+        PopupSurface surface = PopupSurface::Dropdown;
     };
 
     struct Shortcut {
@@ -266,7 +283,8 @@ private:
 
     void draw_widget(Renderer &renderer, const Widget &widget) const;
     void draw_text_centered(Renderer &renderer, const Rect &r,
-                            const char *text, Color color) const;
+                            const char *text, Color color,
+                            FontId font = FontId::Small) const;
 
     std::vector<Widget> widgets_;
     std::vector<RadioGroup> groups_;

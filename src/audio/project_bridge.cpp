@@ -143,6 +143,11 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
         rt_track.vol_r = track.pan < 0.0f ? 1.0f + track.pan : 1.0f;
         rt_track.muted = track.muted;
         rt_track.solo = track.solo;
+        rt_track.record_armed = track.record_armed;
+        rt_track.input_source_name =
+            track.input_source_name.empty()
+                ? "<Select Input>"
+                : track.input_source_name.c_str();
         rt_track.clip_count = static_cast<uint32_t>(track.clips.size());
 
         const std::shared_ptr<NwFxRuntime> fx_runtime =

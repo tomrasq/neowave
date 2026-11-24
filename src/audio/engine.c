@@ -16,6 +16,17 @@
 #define NW_AUDIO_COMMAND_CAPACITY 256u
 #define NW_AUDIO_MAX_RENDER_FRAMES 8192u
 #define NW_AUDIO_MAX_TRACKS 24u
+#define NW_AUDIO_CAPTURE_FRAMES 262144u
+#define NW_AUDIO_MAX_JACK_INPUTS 128u
+#define NW_AUDIO_JACK_PORT_NAME_LEN 256u
+
+typedef struct NwCaptureSlot {
+    uint64_t track_id;
+    float *left;
+    float *right;
+    _Atomic uint64_t write_frame;
+    _Atomic uint64_t read_frame;
+} NwCaptureSlot;
 
 typedef struct NwTrackMixOverride {
     uint64_t id;
@@ -63,6 +74,10 @@ struct NwAudioEngine {
     NwMidiHeld preview_held;
     bool preview_panic_pending;
 
+    /* Audio-thread recording state and UI-owned capture rings. */
+    _Atomic int recording;
+    NwCaptureSlot capture_slots[NW_AUDIO_MAX_TRACKS];
+
     NwMidiEventSink midi_sink;
     void *midi_user;
 
@@ -81,6 +96,15 @@ struct NwAudioEngine {
 #ifdef NW_HAVE_JACK
     jack_client_t *jack_client;
     jack_port_t *jack_ports[2];
+
+    /* Track input routing. The JACK port pointers and their owning stable IDs
+     * are atomic so the audio callback can read them while the UI rewires a
+     * track. Port discovery fills a UI-thread-only name cache. */
+    _Atomic uint64_t input_track_ids[NW_AUDIO_MAX_TRACKS];
+    _Atomic uintptr_t input_ports[NW_AUDIO_MAX_TRACKS];
+    char input_port_names[NW_AUDIO_MAX_JACK_INPUTS]
+                         [NW_AUDIO_JACK_PORT_NAME_LEN];
+    uint32_t input_port_count;
 #endif
 };
 
@@ -137,6 +161,102 @@ static void store_preview_frame(NwAudioEngine *engine, int tick) {
     const int64_t frame = preview_ticks_to_frames(
         engine, current_project(engine), tick);
     atomic_store_explicit(&engine->preview_frame, frame, memory_order_relaxed);
+}
+
+/* Capture slots are created/reused by nw_audio_prepare_capture() on the UI
+ * thread before recording starts, so lookup during render never allocates. */
+static NwCaptureSlot *find_capture_slot(NwAudioEngine *engine,
+                                        uint64_t track_id) {
+    if (!engine || track_id == 0) return NULL;
+    for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
+        if (engine->capture_slots[i].track_id == track_id) {
+            return &engine->capture_slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void capture_write(NwCaptureSlot *slot, const float *left,
+                          const float *right, uint32_t frames) {
+    if (!slot || !slot->left || !slot->right || !left || !right ||
+        frames == 0) {
+        return;
+    }
+
+    const uint64_t capacity = (uint64_t)NW_AUDIO_CAPTURE_FRAMES;
+    uint64_t write = atomic_load_explicit(&slot->write_frame,
+                                          memory_order_relaxed);
+    uint64_t read = atomic_load_explicit(&slot->read_frame,
+                                         memory_order_acquire);
+    if (write - read > capacity) {
+        /* Overrun: drop the oldest audio rather than blocking the callback. */
+        read = write - capacity;
+        atomic_store_explicit(&slot->read_frame, read, memory_order_release);
+    }
+
+    uint64_t available = capacity - (write - read);
+    if (available > frames) available = frames;
+    if (available == 0) return;
+
+    for (uint64_t i = 0; i < available; ++i) {
+        const uint64_t index = (write + i) % capacity;
+        slot->left[index] = left[i];
+        slot->right[index] = right[i];
+    }
+    atomic_store_explicit(&slot->write_frame, write + available,
+                          memory_order_release);
+}
+
+#ifdef NW_HAVE_JACK
+static jack_port_t *track_input_port(const NwAudioEngine *engine,
+                                     uint64_t track_id) {
+    if (!engine || !engine->using_jack) return NULL;
+    for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
+        if (atomic_load_explicit(&engine->input_track_ids[i],
+                                 memory_order_relaxed) != track_id) {
+            continue;
+        }
+        return (jack_port_t *)(uintptr_t)atomic_load_explicit(
+            &engine->input_ports[i], memory_order_acquire);
+    }
+    return NULL;
+}
+#endif
+
+static void capture_audio(NwAudioEngine *engine, const NwRtProject *project,
+                          const float *left, const float *right,
+                          uint32_t frames) {
+    if (!engine || !project || !left || !right || frames == 0) return;
+    if (!atomic_load_explicit(&engine->recording, memory_order_relaxed)) return;
+
+    for (uint32_t t = 0; t < project->track_count &&
+         t < NW_AUDIO_MAX_TRACKS; ++t) {
+        const NwRtTrack *track = &project->tracks[t];
+        if (!track->record_armed) continue;
+        NwCaptureSlot *slot = find_capture_slot(engine, track->id);
+        if (!slot) continue;
+
+        const float *capture_l = NULL;
+        const float *capture_r = NULL;
+#ifdef NW_HAVE_JACK
+        jack_port_t *input = track_input_port(engine, track->id);
+        if (input) {
+            jack_default_audio_sample_t *buffer =
+                jack_port_get_buffer(input, (jack_nframes_t)frames);
+            if (buffer) {
+                capture_l = buffer;
+                capture_r = buffer;
+            }
+        }
+#endif
+        if (!capture_l || !capture_r) {
+            /* Manual backend (or no connected source): capture the rendered
+             * mix so the record button always produces a usable clip. */
+            capture_l = left;
+            capture_r = right;
+        }
+        capture_write(slot, capture_l, capture_r, frames);
+    }
 }
 
 static bool command_dequeue(NwAudioEngine *engine, NwAudioCommand *out) {
@@ -278,6 +398,11 @@ static void process_commands(NwAudioEngine *engine) {
             nw_midi_held_reset(&engine->preview_held);
             engine->preview_panic_pending = true;
             break;
+        case NW_AUDIO_CMD_SET_RECORDING:
+            atomic_store_explicit(&engine->recording,
+                                  command.payload.record.recording ? 1 : 0,
+                                  memory_order_release);
+            break;
         case NW_AUDIO_CMD_PUBLISH_CLIP:
         case NW_AUDIO_CMD_REMOVE_CLIP:
         case NW_AUDIO_CMD_SET_FX_ENABLED:
@@ -309,6 +434,8 @@ static void publish_status(NwAudioEngine *engine, const NwRtProject *project,
     engine->status.tempo = effective_tempo(engine, project);
     engine->status.playing =
         atomic_load_explicit(&engine->playing, memory_order_relaxed) != 0;
+    engine->status.recording =
+        atomic_load_explicit(&engine->recording, memory_order_relaxed) != 0;
     engine->status.meter_l = peak_l;
     engine->status.meter_r = peak_r;
     engine->status.preview_active =
@@ -801,6 +928,8 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
         }
     }
 
+    capture_audio(engine, project, left, right, frames);
+
     atomic_store_explicit(&engine->completed_generation, rendered_generation,
                           memory_order_release);
     publish_status(engine, project, peak_l, peak_r);
@@ -881,6 +1010,7 @@ static NwAudioEngine *create_engine(bool allow_jack, bool warn_on_fallback) {
     atomic_init(&engine->preview_track_id, 0);
     atomic_init(&engine->preview_clip_id, 0);
     atomic_init(&engine->preview_frame, 0);
+    atomic_init(&engine->recording, 0);
     engine->status_generation = 0;
 
 #ifdef NW_HAVE_JACK
@@ -911,6 +1041,10 @@ void nw_audio_destroy(NwAudioEngine *engine) {
         jack_client_close(engine->jack_client);
     }
 #endif
+    for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
+        free(engine->capture_slots[i].left);
+        free(engine->capture_slots[i].right);
+    }
     free(engine);
 }
 
@@ -1063,6 +1197,216 @@ int nw_audio_preview_tick(const NwAudioEngine *engine) {
     const int64_t frame = atomic_load_explicit(&engine->preview_frame,
                                                memory_order_relaxed);
     return preview_frames_to_tick(engine, current_project(engine), frame);
+}
+
+bool nw_audio_prepare_capture(NwAudioEngine *engine, const uint64_t *track_ids,
+                              uint32_t count) {
+    if (!engine || (!track_ids && count != 0)) return false;
+    if (count > NW_AUDIO_MAX_TRACKS) return false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t id = track_ids[i];
+        if (id == 0) return false;
+        NwCaptureSlot *slot = find_capture_slot(engine, id);
+        if (!slot) {
+            for (uint32_t s = 0; s < NW_AUDIO_MAX_TRACKS; ++s) {
+                if (engine->capture_slots[s].track_id == 0) {
+                    slot = &engine->capture_slots[s];
+                    break;
+                }
+            }
+        }
+        if (!slot) return false;
+
+        if (!slot->left) {
+            slot->left = (float *)calloc(NW_AUDIO_CAPTURE_FRAMES,
+                                         sizeof(float));
+        }
+        if (!slot->right) {
+            slot->right = (float *)calloc(NW_AUDIO_CAPTURE_FRAMES,
+                                          sizeof(float));
+        }
+        if (!slot->left || !slot->right) return false;
+
+        slot->track_id = id;
+        atomic_store_explicit(&slot->write_frame, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->read_frame, 0, memory_order_release);
+    }
+    return true;
+}
+
+uint32_t nw_audio_read_capture(NwAudioEngine *engine, uint64_t track_id,
+                               float *left, float *right, uint32_t frames) {
+    if (!engine || frames == 0 || (!left && !right)) return 0;
+    NwCaptureSlot *slot = find_capture_slot(engine, track_id);
+    if (!slot || !slot->left || !slot->right) return 0;
+
+    const uint64_t write = atomic_load_explicit(&slot->write_frame,
+                                                memory_order_acquire);
+    const uint64_t read = atomic_load_explicit(&slot->read_frame,
+                                               memory_order_relaxed);
+    uint64_t available = write - read;
+    if (available > NW_AUDIO_CAPTURE_FRAMES) {
+        available = NW_AUDIO_CAPTURE_FRAMES;
+    }
+    if (available > frames) available = frames;
+    if (available == 0) return 0;
+
+    for (uint64_t i = 0; i < available; ++i) {
+        const uint64_t index = (read + i) % NW_AUDIO_CAPTURE_FRAMES;
+        if (left) left[i] = slot->left[index];
+        if (right) right[i] = slot->right[index];
+    }
+    atomic_store_explicit(&slot->read_frame, read + available,
+                          memory_order_release);
+    return (uint32_t)available;
+}
+
+void nw_audio_set_recording(NwAudioEngine *engine, int recording) {
+    if (!engine) return;
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_SET_RECORDING;
+    command.payload.record.recording = recording ? true : false;
+    nw_audio_enqueue_command(engine, &command);
+}
+
+bool nw_audio_recording(const NwAudioEngine *engine) {
+    if (!engine) return false;
+    return atomic_load_explicit(&engine->recording, memory_order_acquire) != 0;
+}
+
+#ifdef NW_HAVE_JACK
+static uint32_t find_input_slot(NwAudioEngine *engine, uint64_t track_id,
+                                bool create) {
+    for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
+        if (atomic_load_explicit(&engine->input_track_ids[i],
+                                 memory_order_relaxed) == track_id) {
+            return i;
+        }
+    }
+    if (!create) return NW_AUDIO_MAX_TRACKS;
+
+    for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
+        uint64_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &engine->input_track_ids[i], &expected, track_id,
+                memory_order_release, memory_order_relaxed)) {
+            return i;
+        }
+    }
+    return NW_AUDIO_MAX_TRACKS;
+}
+#endif
+
+void nw_audio_refresh_input_ports(NwAudioEngine *engine) {
+    if (!engine) return;
+#ifdef NW_HAVE_JACK
+    engine->input_port_count = 0;
+    if (!engine->using_jack || !engine->jack_client) return;
+
+    const char **ports = jack_get_ports(engine->jack_client, NULL, NULL,
+                                        JackPortIsOutput);
+    if (!ports) return;
+    const char *client_name = jack_get_client_name(engine->jack_client);
+    const size_t client_len = client_name ? strlen(client_name) : 0;
+
+    for (uint32_t i = 0; ports[i] != NULL &&
+         engine->input_port_count < NW_AUDIO_MAX_JACK_INPUTS; ++i) {
+        jack_port_t *port = jack_port_by_name(engine->jack_client, ports[i]);
+        if (!port || !(jack_port_flags(port) & JackPortIsOutput)) continue;
+        const char *name = jack_port_name(port);
+        if (!name || !*name) continue;
+        if (client_len && strncmp(name, client_name, client_len) == 0 &&
+            name[client_len] == ':') {
+            continue;
+        }
+
+        bool duplicate = false;
+        for (uint32_t p = 0; p < engine->input_port_count; ++p) {
+            if (strcmp(engine->input_port_names[p], name) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+
+        strncpy(engine->input_port_names[engine->input_port_count], name,
+                NW_AUDIO_JACK_PORT_NAME_LEN - 1);
+        engine->input_port_names[engine->input_port_count]
+                                [NW_AUDIO_JACK_PORT_NAME_LEN - 1] = '\0';
+        ++engine->input_port_count;
+    }
+    jack_free(ports);
+#endif
+}
+
+uint32_t nw_audio_input_port_count(const NwAudioEngine *engine) {
+#ifdef NW_HAVE_JACK
+    return engine ? engine->input_port_count : 0u;
+#else
+    (void)engine;
+    return 0u;
+#endif
+}
+
+const char *nw_audio_input_port_name(const NwAudioEngine *engine,
+                                     uint32_t index) {
+#ifdef NW_HAVE_JACK
+    if (!engine || index >= engine->input_port_count) return NULL;
+    return engine->input_port_names[index];
+#else
+    (void)engine;
+    (void)index;
+    return NULL;
+#endif
+}
+
+bool nw_audio_set_track_input(NwAudioEngine *engine, uint64_t track_id,
+                              const char *source_port_name) {
+    if (!engine || track_id == 0) return false;
+#ifdef NW_HAVE_JACK
+    if (!engine->using_jack || !engine->jack_client) return true;
+
+    const uint32_t index = find_input_slot(engine, track_id, true);
+    if (index >= NW_AUDIO_MAX_TRACKS) return false;
+
+    jack_port_t *port = (jack_port_t *)(uintptr_t)atomic_load_explicit(
+        &engine->input_ports[index], memory_order_acquire);
+    if (!port) {
+        char name[64];
+        snprintf(name, sizeof(name), "in_%llu",
+                 (unsigned long long)track_id);
+        port = jack_port_register(engine->jack_client, name,
+                                  JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
+        if (!port) return false;
+        atomic_store_explicit(&engine->input_ports[index], (uintptr_t)port,
+                              memory_order_release);
+    }
+
+    jack_port_disconnect(engine->jack_client, port);
+    if (!source_port_name || !*source_port_name ||
+        strcmp(source_port_name, "<Select Input>") == 0) {
+        return true;
+    }
+
+    jack_port_t *source = jack_port_by_name(engine->jack_client,
+                                            source_port_name);
+    if (!source) {
+        fprintf(stderr, "JACK input source not found: %s\n",
+                source_port_name);
+        return false;
+    }
+    if (jack_connect(engine->jack_client, source_port_name,
+                     jack_port_name(port)) != 0) {
+        fprintf(stderr, "Could not connect JACK input %s\n",
+                source_port_name);
+        return false;
+    }
+#else
+    (void)track_id;
+    (void)source_port_name;
+#endif
+    return true;
 }
 
 void nw_audio_update(NwAudioEngine *engine, double dt) {
