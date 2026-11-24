@@ -169,7 +169,9 @@ bool read_wav_file(const std::string &path, WavBuffer *out, std::string *error) 
                                  (static_cast<std::int32_t>(p[1]) << 8) |
                                  (static_cast<std::int32_t>(p[2]) << 16);
             if (value & 0x00800000) value |= ~0x00ffffff;
-            out->samples[i] = static_cast<float>(value) / 2147483648.0f;
+            /* 24-bit samples are sign-extended in place; use their native
+             * full scale, not the 32-bit full scale, or audio is 256x quiet. */
+            out->samples[i] = static_cast<float>(value) / 8388608.0f;
             break;
         }
         case 32:

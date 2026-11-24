@@ -34,6 +34,7 @@ typedef enum NwAudioCommandKind {
     NW_AUDIO_CMD_SET_MIDI_PREVIEW,
     NW_AUDIO_CMD_SEEK_MIDI_PREVIEW,
     NW_AUDIO_CMD_SET_RECORDING,
+    NW_AUDIO_CMD_SET_METRONOME,
 } NwAudioCommandKind;
 
 typedef struct NwAudioCommand {
@@ -101,6 +102,10 @@ typedef struct NwAudioCommand {
         struct {
             bool recording;
         } record;
+
+        struct {
+            bool enabled;
+        } metronome;
     } payload;
 } NwAudioCommand;
 

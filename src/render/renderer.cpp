@@ -126,7 +126,7 @@ struct Renderer::FontData {
 };
 
 Renderer::Renderer() {
-    fonts_.resize(5);
+    fonts_.resize(6);
     batches_.reserve(32);
 }
 
@@ -154,7 +154,7 @@ void Renderer::cleanup() {
 
 bool Renderer::init_fonts(std::string *error) {
     cleanup();
-    fonts_.resize(5);
+    fonts_.resize(6);
 
     std::vector<unsigned char> sans_data;
     if (!read_asset("Inter_24pt-Regular.ttf", &sans_data, error)) return false;
@@ -165,6 +165,7 @@ bool Renderer::init_fonts(std::string *error) {
         int size;
     };
     const FontSpec specs[] = {
+        {FontId::Tiny, "Inter_24pt-Regular.ttf", 13},
         {FontId::Small, "Inter_24pt-Regular.ttf", 16},
         {FontId::Medium, "Inter_24pt-Regular.ttf", 20},
         {FontId::Large, "Inter_24pt-Regular.ttf", 32},

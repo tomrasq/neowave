@@ -59,6 +59,27 @@ void test_theme_constants() {
     CHECK_NEAR(kThemeBgWindow.g, 195.0f / 255.0f, 0.0001f);
     CHECK_NEAR(kThemeBgWindow.b, 218.0f / 255.0f, 0.0001f);
     CHECK_NEAR(kThemeBgDark.a, 235.0f / 255.0f, 0.0001f);
+    /* The meter panel is a touch lighter and more translucent than the
+     * trough, so dark readouts stay legible without a backing box. */
+    CHECK(kThemeMeterPanel.r > kThemeMeterTrough.r);
+    CHECK(kThemeMeterPanel.g > kThemeMeterTrough.g);
+    CHECK(kThemeMeterPanel.b > kThemeMeterTrough.b);
+    CHECK_NEAR(kThemeMeterPanel.r, 113.0f / 255.0f, 0.0001f);
+    CHECK_NEAR(kThemeMeterPanel.g, 124.0f / 255.0f, 0.0001f);
+    CHECK_NEAR(kThemeMeterPanel.b, 158.0f / 255.0f, 0.0001f);
+    CHECK_NEAR(kThemeMeterPanel.a, 163.0f / 255.0f, 0.0001f);
+    CHECK_NEAR(kThemeMeterTrough.r, kThemeMeterClipIdle.r, 0.0001f);
+    CHECK_NEAR(kThemeMeterTrough.g, kThemeMeterClipIdle.g, 0.0001f);
+    CHECK_NEAR(kThemeMeterTrough.b, kThemeMeterClipIdle.b, 0.0001f);
+    CHECK(kThemeMeterClipIdle.r != kThemeAccentRed.r ||
+          kThemeMeterClipIdle.g != kThemeAccentRed.g ||
+          kThemeMeterClipIdle.b != kThemeAccentRed.b);
+    CHECK(kThemeMeterText.r < kThemeText.r);
+    CHECK(kThemeMeterText.g < kThemeText.g);
+    CHECK(kThemeMeterText.b < kThemeText.b);
+    CHECK_NEAR(kThemeMeterText.r, 18.0f / 255.0f, 0.0001f);
+    CHECK_NEAR(kThemeMeterText.g, 20.0f / 255.0f, 0.0001f);
+    CHECK_NEAR(kThemeMeterText.b, 30.0f / 255.0f, 0.0001f);
     CHECK_NEAR(kThemeNeedle.r, 220.0f / 255.0f, 0.0001f);
     CHECK_NEAR(kTransportHeight, 60.0f, 0.0001f);
     CHECK_NEAR(kTimelineHeight, 40.0f, 0.0001f);
@@ -78,7 +99,7 @@ void test_layout() {
     CHECK_NEAR(big.corner.w, 260.0f, 0.001f);
     CHECK_NEAR(big.ruler.x, 260.0f, 0.001f);
     CHECK_NEAR(big.ruler.y, 60.0f, 0.001f);
-    CHECK_NEAR(big.ruler.w, 1372.0f, 0.001f);
+    CHECK_NEAR(big.ruler.w, 1356.0f, 0.001f);
     CHECK_NEAR(big.arrange.x, 260.0f, 0.001f);
     CHECK_NEAR(big.arrange.y, 100.0f, 0.001f);
     /* Arrangement extends under the meter overlay; the ruler stops before it. */
@@ -90,15 +111,18 @@ void test_layout() {
     CHECK_NEAR(big.master.h, 88.0f, 0.001f);
     CHECK_NEAR(big.hscrollbar.y, 922.0f, 0.001f);
     CHECK_NEAR(big.hscrollbar.h, 14.0f, 0.001f);
-    CHECK_NEAR(big.meters.x, 1632.0f, 0.001f);
-    CHECK_NEAR(big.meters.w, 48.0f, 0.001f);
+    CHECK_NEAR(big.meters.x, 1616.0f, 0.001f);
+    CHECK_NEAR(big.meters.w, 64.0f, 0.001f);
+    /* The meter panel starts below the ruler and stops at the master strip. */
+    CHECK_NEAR(big.meters.y, big.ruler.y + big.ruler.h, 0.001f);
+    CHECK_NEAR(big.meters.y + big.meters.h, big.master.y, 0.001f);
 
     const Layout small = compute_layout(640, 360);
     CHECK_EQ(small.width, 640);
     CHECK_EQ(small.height, 360);
     CHECK_NEAR(small.toolbar.h, 60.0f, 0.001f);
     CHECK_NEAR(small.ruler.h, 40.0f, 0.001f);
-    CHECK_NEAR(small.ruler.w, 332.0f, 0.001f);
+    CHECK_NEAR(small.ruler.w, 322.4f, 0.001f);
     CHECK_NEAR(small.arrange.w, 380.0f, 0.001f);
     CHECK_NEAR(small.arrange.h, 146.0f, 0.001f);
     CHECK(small.ruler.x + small.ruler.w <= small.arrange.x + small.arrange.w);
@@ -106,7 +130,9 @@ void test_layout() {
     CHECK(small.master.y >= 0.0f && small.hscrollbar.y >= 0.0f);
     CHECK_NEAR(small.master.y, 250.0f, 0.001f);
     CHECK_NEAR(small.hscrollbar.y, 342.0f, 0.001f);
-    CHECK_NEAR(small.meters.x, 592.0f, 0.001f);
+    CHECK_NEAR(small.meters.x, 582.4f, 0.001f);
+    CHECK_NEAR(small.meters.y, small.ruler.y + small.ruler.h, 0.001f);
+    CHECK_NEAR(small.meters.y + small.meters.h, small.master.y, 0.001f);
 }
 
 void test_track_control_layout() {
@@ -439,6 +465,72 @@ void test_ui_list_selection() {
     CHECK(!ui.dragging("items"));
 }
 
+void test_ui_list_icons() {
+    UI ui;
+    ui.begin(0.0f, 0.0f, false, false, false);
+    ui.list("icons", {"ONE", "TWO"},
+            {IconId::Folder, IconId::Wave}, 0,
+            rect(20.0f, 20.0f, 140.0f, 66.0f));
+    ui.end();
+
+    const Widget *widget = ui.find("icons");
+    CHECK(widget != nullptr);
+    CHECK_EQ(widget->item_icons.size(), 2);
+    CHECK(widget->item_icons[0] == IconId::Folder);
+    CHECK(widget->item_icons[1] == IconId::Wave);
+}
+
+void test_ui_list_row_at() {
+    UI ui;
+    ui.begin(0.0f, 0.0f, false, false, false);
+    ui.list("rows", {"A", "B", "C"}, 0,
+            rect(20.0f, 20.0f, 140.0f, 66.0f));
+    ui.end();
+
+    CHECK_EQ(ui.list_row_at("rows", 30.0f, 25.0f), 0);
+    CHECK_EQ(ui.list_row_at("rows", 30.0f, 47.0f), 1);
+    CHECK_EQ(ui.list_row_at("rows", 30.0f, 70.0f), 2);
+    CHECK_EQ(ui.list_row_at("rows", 30.0f, 86.0f), -1);
+    CHECK_EQ(ui.list_row_at("rows", 10.0f, 25.0f), -1);
+    CHECK_EQ(ui.list_row_at("missing", 30.0f, 25.0f), -1);
+}
+
+void test_ui_hovered_widget() {
+    UI ui;
+    ui.begin(50.0f, 30.0f, false, false, false);
+    ui.button("hit", "HIT", rect(20.0f, 20.0f, 100.0f, 30.0f));
+    ui.end();
+
+    const Widget *hovered = ui.hovered_widget();
+    CHECK(hovered != nullptr);
+    CHECK(hovered && std::string(hovered->id) == "hit");
+
+    UI away;
+    away.begin(300.0f, 300.0f, false, false, false);
+    away.button("hit", "HIT", rect(20.0f, 20.0f, 100.0f, 30.0f));
+    away.end();
+    CHECK(away.hovered_widget() == nullptr);
+}
+
+void test_ui_text_field_font() {
+    UI ui;
+
+    ui.begin(0.0f, 0.0f, false, false, false);
+    ui.text_field("tempo", "120.000", rect(20.0f, 20.0f, 90.0f, 28.0f));
+    ui.end();
+    CHECK(ui.find("tempo") != nullptr);
+    CHECK(ui.find("tempo")->font == FontId::Small);
+
+    /* The font-aware overload must reach the existing widget on update, not
+     * just on first declaration. The tempo field uses it for a slightly larger
+     * display font. */
+    ui.begin(0.0f, 0.0f, false, false, false);
+    ui.text_field("tempo", "120.000", rect(20.0f, 20.0f, 90.0f, 28.0f),
+                  FontId::Medium);
+    ui.end();
+    CHECK(ui.find("tempo")->font == FontId::Medium);
+}
+
 void test_asset_resolution() {
     CHECK(!asset_root().empty());
     CHECK(asset_exists("icon_atlas.rgba"));
@@ -455,7 +547,11 @@ int main() {
     test_track_control_layout();
     test_ui_focus_and_dirty();
     test_ui_list_selection();
+    test_ui_list_icons();
+    test_ui_list_row_at();
+    test_ui_hovered_widget();
     test_ui_text_input();
+    test_ui_text_field_font();
     test_ui_popups_and_shortcuts();
     test_ui_slider_drag();
     test_ui_compact_widgets();

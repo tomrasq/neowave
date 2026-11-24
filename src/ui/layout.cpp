@@ -35,7 +35,10 @@ Layout compute_layout(int width, int height) {
     layout.arrange = rect(sidebar, content_y, content_w, content_h);
     layout.master = rect(sidebar, master_y, content_w, kMasterStripHeight);
     layout.hscrollbar = rect(sidebar, scroll_y, content_w, kHScrollbarHeight);
-    layout.meters = rect(w - meter_w, content_y, meter_w, content_h);
+    /* The meter panel starts directly below the ruler and stops at the pinned
+     * master strip, including the small gutter above it. */
+    layout.meters =
+        rect(w - meter_w, content_y, meter_w, std::max(0.0f, master_y - content_y));
 
     /* The original file browser opens as a right-hand popup rather than a
      * permanently docked panel. The rect is kept here for that popup. */

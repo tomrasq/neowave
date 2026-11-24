@@ -128,6 +128,8 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->label = spec.label;
         widget->popup_id = spec.popup_id;
         widget->rect = spec.rect;
+        widget->font = spec.font;
+        widget->text_color = spec.text_color;
         widget->kind = spec.kind;
         widget->layer = spec.layer;
         widget->visible = spec.visible;
@@ -144,6 +146,7 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->medium_bg = spec.medium_bg;
         widget->center_text = spec.center_text;
         widget->items = spec.items;
+        widget->item_icons = spec.item_icons;
         widget->vertical = spec.vertical;
         widget->scroll_min = spec.scroll_min;
         widget->scroll_max = spec.scroll_max;
@@ -271,12 +274,18 @@ Widget &UI::vslider(const char *id, const char *label, Rect r,
 
 Widget &UI::text_field(const char *id, const char *initial, Rect r,
                        std::function<void(Widget &)> on_change) {
+    return text_field(id, initial, r, FontId::Small, std::move(on_change));
+}
+
+Widget &UI::text_field(const char *id, const char *initial, Rect r, FontId font,
+                       std::function<void(Widget &)> on_change) {
     Widget spec;
     spec.id = id ? id : "";
     spec.rect = r;
     spec.kind = WidgetKind::TextField;
     spec.layer = current_layer_;
     spec.popup_id = current_popup_;
+    spec.font = font;
     spec.text = initial ? initial : "";
     spec.cursor = spec.text.size();
     spec.on_change = std::move(on_change);
@@ -296,6 +305,26 @@ Widget &UI::list(const char *id, const std::vector<std::string> &items,
     spec.selected_item = selected;
     spec.on_change = std::move(on_change);
     return add_or_update(spec, true);
+}
+
+Widget &UI::list(const char *id, const std::vector<std::string> &items,
+                 const std::vector<IconId> &icons, int selected, Rect r,
+                 std::function<void(Widget &)> on_change) {
+    Widget &widget = list(id, items, selected, r, std::move(on_change));
+    widget.item_icons = icons;
+    return widget;
+}
+
+int UI::list_row_at(const char *id, float x, float y) const {
+    const Widget *widget = find(id);
+    if (!widget || widget->kind != WidgetKind::List ||
+        !widget_hittable(*widget) || !contains(widget->rect, x, y)) {
+        return -1;
+    }
+    const int row = widget->list_scroll +
+                    static_cast<int>((y - widget->rect.y) / kListRowHeight);
+    if (row < 0 || row >= static_cast<int>(widget->items.size())) return -1;
+    return row;
 }
 
 Widget &UI::menu(const char *id, const char *label, Rect r,
@@ -589,6 +618,13 @@ void UI::focus(const char *id) {
 const char *UI::focused_id() const {
     if (focused_ < 0 || focused_ >= static_cast<int>(widgets_.size())) return nullptr;
     return widgets_[static_cast<std::size_t>(focused_)].id.c_str();
+}
+
+const Widget *UI::hovered_widget() const {
+    for (const Widget &widget : widgets_) {
+        if (widget.hover) return &widget;
+    }
+    return nullptr;
 }
 
 bool UI::dragging(const char *id) const {
@@ -1071,16 +1107,17 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         else if (widget.medium_bg) bg = kThemeBgMedium;
         bottom_shadow(renderer, r, kThemeShadow);
         renderer.rectf(r, bg);
-        const float text_w = renderer.text_width(widget.text.c_str(), FontId::Mono);
+        const FontId font = widget.font;
+        const float text_w = renderer.text_width(widget.text.c_str(), font);
         const float text_x = widget.center_text
             ? r.x + std::max(0.0f, (r.w - text_w) * 0.5f)
             : r.x + 6.0f;
-        renderer.text(text_x, r.y + (r.h - renderer.text_height()) * 0.5f,
-                      widget.text.c_str(), kThemeText, FontId::Mono);
+        renderer.text(text_x, r.y + (r.h - renderer.text_height(font)) * 0.5f,
+                      widget.text.c_str(), widget.text_color, font);
         if (widget.focused) {
             const std::string prefix = widget.text.substr(0, widget.cursor);
             const float caret_x = text_x +
-                renderer.text_width(prefix.c_str(), FontId::Mono);
+                renderer.text_width(prefix.c_str(), font);
             renderer.rectf(rect(caret_x, r.y + 5.0f, 1.0f, r.h - 10.0f),
                            kThemeAccentBlue);
         }
@@ -1106,7 +1143,17 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
                 row_bg = kThemeDropdownHover;
             }
             if (row_bg.a > 0.0f) renderer.rectf(rect(r.x + 1.0f, y, r.w - 2.0f, row_h), row_bg);
-            renderer.text(r.x + 8.0f, y + (row_h - renderer.text_height()) * 0.5f,
+            float text_x = r.x + 8.0f;
+            if (widget.item_icons.size() == widget.items.size()) {
+                const Color icon_color =
+                    row == widget.selected_item ? kThemeText : kThemeTextDim;
+                renderer.icon(widget.item_icons[i],
+                              rect(r.x + 4.0f,
+                                   y + (row_h - 16.0f) * 0.5f, 16.0f, 16.0f),
+                              icon_color);
+                text_x = r.x + 24.0f;
+            }
+            renderer.text(text_x, y + (row_h - renderer.text_height()) * 0.5f,
                           widget.items[i].c_str(), kThemeText, FontId::Small);
         }
         renderer.clear_scissor();

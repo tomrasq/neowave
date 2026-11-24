@@ -26,6 +26,7 @@ inline Rect rect(float x, float y, float w, float h) {
 
 enum class FontId {
     Bitmap,
+    Tiny,
     Small,
     Medium,
     Large,
