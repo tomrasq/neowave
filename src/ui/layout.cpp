@@ -48,6 +48,38 @@ Layout compute_layout(int width, int height) {
     return layout;
 }
 
+TrackControlLayout track_control_layout(const Rect &headers, float row_y,
+                                        float track_height, bool collapsed) {
+    TrackControlLayout result;
+    if (headers.w < 150.0f) return result;
+
+    const float control_x = headers.x + 12.0f;
+    const float control_w = headers.w - 24.0f;
+    const float visible_bottom = headers.y + headers.h;
+    /* Anchor controls to the full strip, not to the visible remainder of a
+     * partially clipped strip at the bottom of the viewport. */
+    const float track_bottom = row_y + track_height;
+
+    const float pan_y = track_bottom - 52.0f;
+    result.show_pan = !collapsed && track_height >= 110.0f &&
+                      pan_y >= headers.y &&
+                      pan_y + kTrackControlSliderHeight <= visible_bottom;
+    if (result.show_pan) {
+        result.pan = rect(control_x, pan_y, control_w,
+                          kTrackControlSliderHeight);
+    }
+
+    const float vol_y = track_bottom - 30.0f;
+    const float min_height = collapsed ? 60.0f : 110.0f;
+    result.show_vol = track_height >= min_height && vol_y >= headers.y &&
+                      vol_y + kTrackControlSliderHeight <= visible_bottom;
+    if (result.show_vol) {
+        result.vol = rect(control_x, vol_y, control_w,
+                          kTrackControlSliderHeight);
+    }
+    return result;
+}
+
 Rect clamp_rect(const Rect &r, const Rect &bounds) {
     const float x0 = std::max(bounds.x, r.x);
     const float y0 = std::max(bounds.y, r.y);

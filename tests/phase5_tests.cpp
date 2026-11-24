@@ -63,6 +63,7 @@ void test_theme_constants() {
     CHECK_NEAR(kTransportHeight, 60.0f, 0.0001f);
     CHECK_NEAR(kTimelineHeight, 40.0f, 0.0001f);
     CHECK_NEAR(kTrackHeight, 148.0f, 0.0001f);
+    CHECK_NEAR(kTrackControlSliderHeight, 8.0f, 0.0001f);
     CHECK_NEAR(kSidebarWidth, 260.0f, 0.0001f);
     CHECK_NEAR(kBasePixelsPerSecond, 200.0f, 0.0001f);
 }
@@ -106,6 +107,46 @@ void test_layout() {
     CHECK_NEAR(small.master.y, 250.0f, 0.001f);
     CHECK_NEAR(small.hscrollbar.y, 342.0f, 0.001f);
     CHECK_NEAR(small.meters.x, 592.0f, 0.001f);
+}
+
+void test_track_control_layout() {
+    const Rect headers = rect(0.0f, 100.0f, 260.0f, 600.0f);
+    const TrackControlLayout normal =
+        track_control_layout(headers, 100.0f, kTrackHeight, false);
+    CHECK(normal.show_pan);
+    CHECK(normal.show_vol);
+    CHECK_NEAR(normal.pan.y, 196.0f, 0.001f);
+    CHECK_NEAR(normal.vol.y, 218.0f, 0.001f);
+    CHECK_NEAR(normal.pan.h, kTrackControlSliderHeight, 0.001f);
+    CHECK_NEAR(normal.vol.h, kTrackControlSliderHeight, 0.001f);
+
+    /* A strip clipped 10px at the bottom keeps controls anchored to its full
+     * height; the old code lifted them by the clipped amount. */
+    const float bottom_y = headers.y + headers.h - kTrackHeight + 10.0f;
+    const TrackControlLayout bottom =
+        track_control_layout(headers, bottom_y, kTrackHeight, false);
+    CHECK(bottom.show_pan);
+    CHECK(bottom.show_vol);
+    CHECK_NEAR(bottom.pan.y, 658.0f, 0.001f);
+    CHECK_NEAR(bottom.vol.y, 680.0f, 0.001f);
+    CHECK(bottom.pan.y > 648.0f);
+    CHECK(bottom.vol.y > 670.0f);
+
+    const float far_bottom_y = headers.y + headers.h - kTrackHeight + 40.0f;
+    const TrackControlLayout far_bottom =
+        track_control_layout(headers, far_bottom_y, kTrackHeight, false);
+    CHECK(far_bottom.show_pan);
+    CHECK(!far_bottom.show_vol);
+
+    const TrackControlLayout collapsed =
+        track_control_layout(headers, 100.0f, kTrackCollapsedHeight, true);
+    CHECK(!collapsed.show_pan);
+    CHECK(collapsed.show_vol);
+
+    const TrackControlLayout narrow = track_control_layout(
+        rect(0.0f, 100.0f, 140.0f, 600.0f), 100.0f, kTrackHeight, false);
+    CHECK(!narrow.show_pan);
+    CHECK(!narrow.show_vol);
 }
 
 struct ClickState {
@@ -411,6 +452,7 @@ void test_asset_resolution() {
 int main() {
     test_theme_constants();
     test_layout();
+    test_track_control_layout();
     test_ui_focus_and_dirty();
     test_ui_list_selection();
     test_ui_text_input();

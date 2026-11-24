@@ -312,8 +312,6 @@ void draw_track_headers(Renderer &renderer, const Arrangement &arrangement,
         /* The legacy header reserves the left 40px for the delete icon. */
         renderer.text(t.x + 44.0f, y + 9.0f, name.c_str(),
                       kThemeText, FontId::Small);
-        renderer.text(t.x + 44.0f, y + 27.0f, "STEREO",
-                      kThemeTextDim, FontId::Small);
     }
 }
 

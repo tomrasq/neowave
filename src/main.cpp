@@ -2144,35 +2144,29 @@ void declare_ui(App &app) {
             }
         }
 
-        if (sidebar_w >= 150.0f) {
-            const float control_x = headers.x + 12.0f;
-            const float control_w = sidebar_w - 24.0f;
-            if (!collapsed && row_h >= 110.0f) {
-                ui.slider(pan_id.c_str(), "Pan",
-                          rect(control_x, row_y + row_h - 52.0f,
-                               control_w, 12.0f),
-                          -1.0f, 1.0f, track->pan,
-                          [&app, track_id](Widget &widget) {
-                              TrackModel *model = find_track_model(app, track_id);
-                              if (!model) return;
-                              TrackMix mix = track_mix_of(*model);
-                              mix.pan = widget.value;
-                              set_track_mix(app, track_id, mix);
-                          }, true, 2);
-            }
-            if (row_h >= (collapsed ? 60.0f : 110.0f)) {
-                ui.slider(vol_id.c_str(), "Vol",
-                          rect(control_x, row_y + row_h - 30.0f,
-                               control_w, 12.0f),
-                          kMinVolumeDb, kMaxVolumeDb, gain_to_db(track->volume),
-                          [&app, track_id](Widget &widget) {
-                              TrackModel *model = find_track_model(app, track_id);
-                              if (!model) return;
-                              TrackMix mix = track_mix_of(*model);
-                              mix.volume = db_to_gain(widget.value);
-                              set_track_mix(app, track_id, mix);
-                          }, true, 1);
-            }
+        const TrackControlLayout controls =
+            track_control_layout(headers, row_y, row_h_full, collapsed);
+        if (controls.show_pan) {
+            ui.slider(pan_id.c_str(), "Pan", controls.pan,
+                      -1.0f, 1.0f, track->pan,
+                      [&app, track_id](Widget &widget) {
+                          TrackModel *model = find_track_model(app, track_id);
+                          if (!model) return;
+                          TrackMix mix = track_mix_of(*model);
+                          mix.pan = widget.value;
+                          set_track_mix(app, track_id, mix);
+                      }, true, 2);
+        }
+        if (controls.show_vol) {
+            ui.slider(vol_id.c_str(), "Vol", controls.vol,
+                      kMinVolumeDb, kMaxVolumeDb, gain_to_db(track->volume),
+                      [&app, track_id](Widget &widget) {
+                          TrackModel *model = find_track_model(app, track_id);
+                          if (!model) return;
+                          TrackMix mix = track_mix_of(*model);
+                          mix.volume = db_to_gain(widget.value);
+                          set_track_mix(app, track_id, mix);
+                      }, true, 1);
         }
     }
 
@@ -3264,9 +3258,9 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     float fy = 0.0f;
     frame_mouse_position(window, *app, &fx, &fy);
 
-    /* The FX plugin grid is the one place that keeps standard wheel direction:
-     * up moves toward the first row, down moves toward later rows. The panel
-     * itself scrolls in pixels, as in the legacy microui container. */
+    /* All scrollable surfaces use natural wheel direction: wheel-up moves
+     * toward earlier content. The FX panel itself scrolls in pixels, as in
+     * the legacy microui container. */
     if (app->ui.popup_open("fx.rack") &&
         point_in(fx_plugins_rect(*app), fx, fy)) {
         const FxPluginGrid grid = fx_plugin_grid(*app);
@@ -3326,7 +3320,7 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
                (point_in(a, fx, fy) ||
                 point_in(app->layout.track_headers, fx, fy))) {
         arr.set_vertical_scroll(
-            arr.vertical_scroll() +
+            arr.vertical_scroll() -
                 static_cast<float>(yoffset) * arr.track_height(0) * 0.5f,
             a.h);
     } else {
