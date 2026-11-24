@@ -73,6 +73,25 @@ void nw_audio_seek_midi_preview(NwAudioEngine *engine, int start_tick);
 bool nw_audio_preview_active(const NwAudioEngine *engine);
 int nw_audio_preview_tick(const NwAudioEngine *engine);
 
+/* Recording. The UI allocates capture rings for the armed tracks, tells the
+ * audio thread to start/stop, then drains the rings into ClipModel audio data.
+ * Capture is allocation-free on the audio thread. With JACK, an armed track
+ * captures its selected input port; without one it captures the rendered mix. */
+bool nw_audio_prepare_capture(NwAudioEngine *engine, const uint64_t *track_ids,
+                              uint32_t count);
+uint32_t nw_audio_read_capture(NwAudioEngine *engine, uint64_t track_id,
+                               float *left, float *right, uint32_t frames);
+void nw_audio_set_recording(NwAudioEngine *engine, int recording);
+bool nw_audio_recording(const NwAudioEngine *engine);
+
+/* JACK input discovery/routing. Safe to call from the UI thread. */
+void nw_audio_refresh_input_ports(NwAudioEngine *engine);
+uint32_t nw_audio_input_port_count(const NwAudioEngine *engine);
+const char *nw_audio_input_port_name(const NwAudioEngine *engine,
+                                     uint32_t index);
+bool nw_audio_set_track_input(NwAudioEngine *engine, uint64_t track_id,
+                              const char *source_port_name);
+
 void nw_audio_update(NwAudioEngine *engine, double dt);
 double nw_audio_time(const NwAudioEngine *engine);
 void nw_audio_meters(const NwAudioEngine *engine, float *left, float *right);

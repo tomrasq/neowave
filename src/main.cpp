@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,11 @@ enum class ProjectPopupMode {
     Export,
 };
 
+struct FxScalePointDesc {
+    float value = 0.0f;
+    std::string label;
+};
+
 struct FxControlDesc {
     std::string symbol;
     std::string name;
@@ -57,6 +63,10 @@ struct FxControlDesc {
     float max_value = 1.0f;
     float default_value = 0.0f;
     bool trigger = false;
+    bool toggled = false;
+    bool logarithmic = false;
+    float step_value = 0.0f;
+    std::vector<FxScalePointDesc> scale_points;
 };
 
 struct FxPluginDesc {
@@ -101,6 +111,15 @@ struct FxUiState {
     int path_index = -1;
     std::string path_buffer;
     int plugin_scroll = 0;
+    /* Legacy panels scroll their contents in pixels, not widget rows. */
+    float param_scroll_px = 0.0f;
+    float plugin_scroll_px = 0.0f;
+};
+
+struct RecordingClipRef {
+    StableId track_id = kInvalidStableId;
+    StableId clip_id = kInvalidStableId;
+    uint32_t sample_rate = 0;
 };
 
 struct MidiUiState {
@@ -151,6 +170,11 @@ struct App {
     double display_time = 0.0;
     std::vector<std::pair<float, float>> test_clicks;
     bool recording = false;
+    std::vector<RecordingClipRef> recording_clips;
+    std::vector<float> record_scratch_l;
+    std::vector<float> record_scratch_r;
+    double last_record_publish = 0.0;
+    double last_input_refresh = 0.0;
     bool ruler_scrubbing = false;
     bool rubber_band_pressed = false;
     bool rubber_band_dragging = false;
@@ -439,6 +463,150 @@ ClipModel *find_clip_model(App &app, StableId track_id, StableId clip_id) {
     return nullptr;
 }
 
+void apply_track_inputs(App &app) {
+    nw_audio_refresh_input_ports(app.audio);
+    for (const TrackModel &track : app.project.tracks) {
+        const bool unselected = track.input_source_name.empty() ||
+                                track.input_source_name == "<Select Input>";
+        nw_audio_set_track_input(app.audio, track.id,
+                                 unselected ? nullptr
+                                            : track.input_source_name.c_str());
+    }
+}
+
+bool start_recording(App &app) {
+    if (app.recording) return false;
+
+    std::vector<TrackModel *> targets;
+    for (TrackModel &track : app.project.tracks) {
+        if (track.record_armed) targets.push_back(&track);
+    }
+    if (targets.empty()) {
+        TrackModel *fallback = nullptr;
+        if (app.editor) {
+            fallback = find_track_model(app,
+                                        app.editor->selection().primary_track_id);
+        }
+        if (!fallback && !app.project.tracks.empty()) {
+            fallback = &app.project.tracks.front();
+        }
+        if (fallback) {
+            fallback->record_armed = true;
+            targets.push_back(fallback);
+        }
+    }
+    if (targets.empty()) return false;
+
+    std::vector<uint64_t> ids;
+    ids.reserve(targets.size());
+    for (TrackModel *track : targets) ids.push_back(track->id);
+    if (!nw_audio_prepare_capture(app.audio, ids.data(),
+                                  static_cast<uint32_t>(ids.size()))) {
+        return false;
+    }
+
+    const uint32_t rate = nw_audio_sample_rate(app.audio);
+    const double start = nw_audio_time(app.audio);
+    app.recording_clips.clear();
+    for (TrackModel *track : targets) {
+        ClipModel clip;
+        clip.id = app.project.allocate_id();
+        clip.kind = ClipKind::Audio;
+        clip.stereo = true;
+        clip.start_time = start;
+        clip.offset = 0.0;
+        clip.duration = 0.0;
+        clip.active_length = 0;
+        clip.audio_sample_rate = static_cast<int>(rate);
+        clip.audio_channels = 2;
+        track->clips.push_back(clip);
+        if (app.editor) app.editor->select_clip(track->id, clip.id, false);
+        app.recording_clips.push_back({track->id, clip.id, rate});
+    }
+
+    app.recording = true;
+    app.last_record_publish = glfwGetTime();
+    publish_project(app);
+    nw_audio_set_recording(app.audio, 1);
+    nw_audio_set_playing(app.audio, 1);
+    set_status(app, "Recording");
+    return true;
+}
+
+void drain_recordings(App &app, bool publish_now) {
+    if (app.recording_clips.empty()) return;
+
+    constexpr std::size_t kChunkFrames = 8192u;
+    if (app.record_scratch_l.size() < kChunkFrames) {
+        app.record_scratch_l.resize(kChunkFrames);
+        app.record_scratch_r.resize(kChunkFrames);
+    }
+
+    bool changed = false;
+    for (const RecordingClipRef &ref : app.recording_clips) {
+        ClipModel *clip = find_clip_model(app, ref.track_id, ref.clip_id);
+        if (!clip) continue;
+        bool clip_changed = false;
+        for (;;) {
+            const uint32_t frames = nw_audio_read_capture(
+                app.audio, ref.track_id, app.record_scratch_l.data(),
+                app.record_scratch_r.data(),
+                static_cast<uint32_t>(kChunkFrames));
+            if (frames == 0) break;
+            clip->audio_left.insert(clip->audio_left.end(),
+                                    app.record_scratch_l.begin(),
+                                    app.record_scratch_l.begin() + frames);
+            clip->audio_right.insert(clip->audio_right.end(),
+                                     app.record_scratch_r.begin(),
+                                     app.record_scratch_r.begin() + frames);
+            clip_changed = true;
+        }
+        if (!clip_changed) continue;
+        changed = true;
+        const std::int64_t frames =
+            static_cast<std::int64_t>(clip->audio_left.size());
+        const double rate = ref.sample_rate > 0
+                                ? static_cast<double>(ref.sample_rate)
+                                : static_cast<double>(DEFAULT_SAMPLE_RATE);
+        clip->active_length = frames;
+        clip->duration = static_cast<double>(frames) / rate;
+        clip->stereo = true;
+        clip->audio_channels = 2;
+        if (publish_now) {
+            generate_peaks(clip->audio_left, &clip->peaks);
+            generate_peaks(clip->audio_right, &clip->peaks_r);
+        }
+    }
+
+    if (!changed) return;
+    app.static_dirty = true;
+    if (publish_now) {
+        publish_project(app);
+        app.last_record_publish = glfwGetTime();
+    }
+}
+
+void finish_recording(App &app) {
+    if (!app.recording && app.recording_clips.empty()) return;
+
+    nw_audio_set_recording(app.audio, 0);
+    /* Wait until the render callback has consumed the stop command before
+     * draining, so the final tail is not captured after the last read. */
+    for (int i = 0; i < 200 && nw_audio_recording(app.audio); ++i) {
+        if (nw_audio_using_jack(app.audio)) {
+            std::this_thread::yield();
+        } else {
+            nw_audio_update(app.audio, 0.0);
+        }
+    }
+
+    app.recording = false;
+    drain_recordings(app, true);
+    app.recording_clips.clear();
+    publish_project(app);
+    set_status(app, "Recording stopped");
+}
+
 bool midi_velocity_focused(const App &app) {
     const char *id = app.ui.focused_id();
     return id && std::strcmp(id, "midi.velocity") == 0;
@@ -604,6 +772,7 @@ void republish_after_load(App &app) {
     close_midi_editor(app);
     nw_audio_reset(app.audio);
     publish_project(app);
+    apply_track_inputs(app);
     if (app.bridge) app.bridge->clear_fx_cache();
     app.ui.close_all_popups();
     app.overlay.selecting = false;
@@ -632,6 +801,7 @@ void save_project_now(App &app, const std::string &path) {
 }
 
 void load_project_now(App &app, const std::string &path) {
+    if (app.recording) finish_recording(app);
     ProjectModel loaded;
     std::string error;
     if (!load_project(path, &loaded, &error)) {
@@ -703,6 +873,11 @@ void add_track_now(App &app) {
     track.idx = static_cast<int>(app.project.tracks.size());
     track.name = "TRACK " + std::to_string(app.project.tracks.size() + 1);
     apply_edit_flags(app, app.editor->add_track(track));
+    /* Legacy add_new_track() makes the new strip the primary selection. */
+    EditorSelection &selection = app.editor->selection();
+    selection.clear();
+    selection.primary_track_id = track.id;
+    app.static_dirty = true;
     set_status(app, "Added " + track.name);
 }
 
@@ -879,9 +1054,22 @@ void load_fx_plugins(App &app) {
         desc.controls.reserve(infos[i].control_count);
         for (uint32_t c = 0; c < infos[i].control_count; ++c) {
             const NwFxControlInfo &info = infos[i].controls[c];
-            desc.controls.push_back({info.symbol, info.name[0] ? info.name : info.symbol,
-                                     info.min_value, info.max_value,
-                                     info.default_value, info.is_trigger});
+            FxControlDesc control;
+            control.symbol = info.symbol;
+            control.name = info.name[0] ? info.name : info.symbol;
+            control.min_value = info.min_value;
+            control.max_value = info.max_value;
+            control.default_value = info.default_value;
+            control.trigger = info.is_trigger;
+            control.toggled = info.is_toggled;
+            control.logarithmic = info.is_logarithmic;
+            control.step_value = info.step_value;
+            control.scale_points.reserve(info.scale_point_count);
+            for (uint32_t p = 0; p < info.scale_point_count; ++p) {
+                control.scale_points.push_back(
+                    {info.scale_points[p].value, info.scale_points[p].label});
+            }
+            desc.controls.push_back(std::move(control));
         }
         app.plugins.push_back(std::move(desc));
     }
@@ -1494,18 +1682,20 @@ Rect project_popup_rect(const App &app) {
 }
 
 Rect fx_rack_rect(const App &app) {
-    const float width = static_cast<float>(app.fb_width) * 0.64f;
-    const float height = width * 0.70f;
-    return rect((static_cast<float>(app.fb_width) - width) * 0.5f,
-                (static_cast<float>(app.fb_height) - height) * 0.5f,
-                width, height);
+    /* Legacy uses integer dimensions: pw = w*64%, ph = pw*70%. */
+    const int width = app.fb_width * 64 / 100;
+    const int height = width * 70 / 100;
+    return rect(static_cast<float>((app.fb_width - width) / 2),
+                static_cast<float>((app.fb_height - height) / 2),
+                static_cast<float>(width), static_cast<float>(height));
 }
 
 Rect fx_plugins_rect(const App &app) {
     const Rect rack = fx_rack_rect(app);
     const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
                            rack.w - 12.0f, rack.h - 12.0f);
-    const float plugins_h = rack.h * 0.24f;
+    const float plugins_h = static_cast<float>(
+        static_cast<int>(rack.h) * 24 / 100);
     const float plugins_y = body.y + body.h - 4.0f - plugins_h;
     return rect(body.x + 4.0f, plugins_y, body.w - 8.0f, plugins_h);
 }
@@ -1516,19 +1706,23 @@ struct FxPluginGrid {
     int rows = 0;
     int max_scroll = 0;
     int scroll = 0;
+    int scroll_max_px = 0;
+    float visible_ratio = 1.0f;
 };
 
 FxPluginGrid fx_plugin_grid(const App &app) {
     constexpr int kItemWidth = 340;
     constexpr int kItemHeight = 26;
+    constexpr int kItemGap = 4;
+    constexpr int kPanelPadding = 6;
     constexpr int kMaxColumns = 3;
 
     const Rect outer = fx_plugins_rect(app);
     const float inner_w = std::max(1.0f, outer.w - 8.0f);
-    const float inner_h = std::max(1.0f, outer.h - 8.0f);
 
     FxPluginGrid grid;
-    grid.max_rows = std::max(1, static_cast<int>(inner_h) / kItemHeight);
+    /* Legacy measures rows against the panel rect, not its inset body. */
+    grid.max_rows = std::max(1, static_cast<int>(outer.h) / kItemHeight);
     const int max_cols = std::max(1, static_cast<int>(inner_w) / kItemWidth);
     const int count = static_cast<int>(app.plugins.size());
     const int needed_cols = count > 0
@@ -1538,7 +1732,202 @@ FxPluginGrid fx_plugin_grid(const App &app) {
     grid.rows = count > 0 ? (count + grid.cols - 1) / grid.cols : 0;
     grid.max_scroll = std::max(0, grid.rows - grid.max_rows);
     grid.scroll = std::max(0, std::min(app.fx.plugin_scroll, grid.max_scroll));
+
+    /* microui's content size excludes the trailing row spacing but adds the
+     * container padding once it builds the scrollbar. */
+    const int content_h = grid.rows > 0
+        ? grid.rows * kItemHeight + (grid.rows - 1) * kItemGap : 0;
+    const int scroll_content_h = content_h + 2 * kPanelPadding;
+    grid.scroll_max_px = std::max(
+        0, scroll_content_h - static_cast<int>(outer.h));
+    grid.visible_ratio = scroll_content_h > 0
+        ? static_cast<float>(outer.h) / static_cast<float>(scroll_content_h)
+        : 1.0f;
     return grid;
+}
+
+/* Legacy FX rack geometry: narrow vertical faders in a fixed-width card,
+ * discrete controls piled to their right instead of sharing the fader grid. */
+constexpr float kFxCellPadX = 12.0f;
+constexpr float kFxControlGap = 32.0f;
+constexpr float kFxButtonPadX = 12.0f;
+constexpr float kFxButtonPadY = 4.0f;
+constexpr float kFxButtonGap = 8.0f;
+constexpr float kFxFaderWidth = 12.0f;
+constexpr float kFxFaderCardWidth = 84.0f;
+constexpr float kFxFaderCardHeight = 140.0f;
+constexpr float kFxFaderGap = 12.0f;
+constexpr float kFxGroupGap = 16.0f;
+
+enum class FxUiControlKind {
+    Fader,
+    Toggle,
+    Scale,
+    Label,
+    File,
+};
+
+struct FxUiControl {
+    FxUiControlKind kind = FxUiControlKind::Label;
+    const FxControlDesc *control = nullptr;
+    float pref_w = 0.0f;
+    float pref_h = 0.0f;
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+};
+
+std::string fx_format_g(float value) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(value));
+    return buf;
+}
+
+/* Legacy nw_ellipsize(): keep as much of the caption as fits, then "...". */
+std::string fx_ellipsize(const Renderer &renderer, const std::string &text,
+                         float max_w) {
+    if (renderer.text_width(text.c_str(), FontId::Small) <= max_w) return text;
+    constexpr char kEllipsis[] = "...";
+    const float ellipsis_w =
+        renderer.text_width(kEllipsis, FontId::Small);
+    if (max_w <= ellipsis_w) return kEllipsis;
+    std::string candidate = text;
+    while (!candidate.empty()) {
+        candidate.pop_back();
+        const std::string with_ellipsis = candidate + kEllipsis;
+        if (renderer.text_width(with_ellipsis.c_str(), FontId::Small) <= max_w) {
+            return with_ellipsis;
+        }
+    }
+    return kEllipsis;
+}
+
+/* Legacy panels clip their children to the panel body. The retained UI has no
+ * per-widget scissor, so clip the declared rects at the panel bounds instead. */
+Rect fx_clip_to_panel(Rect r, const Rect &panel) {
+    const float left = std::max(r.x, panel.x);
+    const float top = std::max(r.y, panel.y);
+    const float right = std::min(r.x + r.w, panel.x + panel.w);
+    const float bottom = std::min(r.y + r.h, panel.y + panel.h);
+    if (right <= left || bottom <= top) return rect(0.0f, 0.0f, 0.0f, 0.0f);
+    return rect(left, top, right - left, bottom - top);
+}
+
+float fx_scale_button_width(const Renderer &renderer,
+                            const FxScalePointDesc &point) {
+    return renderer.text_width(point.label.c_str(), FontId::Small) +
+           2.0f * kFxButtonPadX;
+}
+
+std::vector<FxUiControl> fx_collect_ui_controls(const Renderer &renderer,
+                                                const FxPluginDesc &desc,
+                                                const FxEntry &fx,
+                                                float max_w,
+                                                const std::string &file_label) {
+    std::vector<FxUiControl> controls;
+    controls.reserve(desc.controls.size() + 1);
+
+    auto value_for = [&fx](const FxControlDesc &control) {
+        for (const FxPort &port : fx.ports) {
+            if (port.symbol == control.symbol) return static_cast<float>(port.value);
+        }
+        return control.default_value;
+    };
+
+    const float button_h =
+        renderer.text_height(FontId::Small) + 2.0f * kFxButtonPadY;
+    for (const FxControlDesc &control : desc.controls) {
+        FxUiControl item;
+        item.control = &control;
+
+        if (!control.scale_points.empty()) {
+            item.kind = FxUiControlKind::Scale;
+            const std::string current =
+                control.name + ": " + fx_format_g(value_for(control));
+            float widest = renderer.text_width(current.c_str(), FontId::Small);
+            for (const FxScalePointDesc &point : control.scale_points) {
+                widest = std::max(widest, fx_scale_button_width(renderer, point));
+            }
+            item.pref_w = widest;
+            const std::size_t count = control.scale_points.size();
+            item.pref_h = 20.0f + static_cast<float>(count) * button_h +
+                          std::max<std::size_t>(0, count - 1) * kFxButtonGap;
+        } else if (control.toggled || control.trigger) {
+            item.kind = FxUiControlKind::Toggle;
+            item.pref_w = renderer.text_width(control.name.c_str(), FontId::Small) +
+                          24.0f + 2.0f * kFxCellPadX;
+            item.pref_h = 24.0f + 2.0f * kFxButtonPadY;
+        } else if (control.max_value > control.min_value) {
+            item.kind = FxUiControlKind::Fader;
+            item.pref_w = kFxFaderCardWidth;
+            item.pref_h = kFxFaderCardHeight;
+        } else {
+            item.kind = FxUiControlKind::Label;
+            item.pref_w = renderer.text_width(control.name.c_str(), FontId::Small) +
+                          2.0f * kFxCellPadX;
+            item.pref_h = 20.0f + 2.0f * kFxButtonPadY;
+        }
+        item.pref_w = std::min(item.pref_w, max_w);
+        controls.push_back(item);
+    }
+
+    if (desc.accepts_path && !file_label.empty()) {
+        FxUiControl file;
+        file.kind = FxUiControlKind::File;
+        file.pref_w = renderer.text_width(file_label.c_str(), FontId::Small) +
+                      2.0f * kFxButtonPadX;
+        file.pref_w = std::min(file.pref_w, max_w);
+        file.pref_h = 28.0f + 2.0f * kFxButtonPadY;
+        controls.push_back(file);
+    }
+
+    std::stable_partition(controls.begin(), controls.end(),
+                          [](const FxUiControl &item) {
+                              return item.kind == FxUiControlKind::Fader;
+                          });
+    return controls;
+}
+
+void fx_layout_fader_cards(std::vector<FxUiControl> &controls,
+                           std::size_t begin, std::size_t end, float x0,
+                           float width, float gap) {
+    float x = x0;
+    float y = 0.0f;
+    for (std::size_t i = begin; i < end; ++i) {
+        FxUiControl &item = controls[i];
+        if (x > x0 && x + item.pref_w > x0 + width) {
+            x = x0;
+            y += kFxFaderCardHeight + gap;
+        }
+        item.x = x;
+        item.y = y;
+        item.w = std::min(item.pref_w, width);
+        item.h = kFxFaderCardHeight;
+        x += item.w + gap;
+    }
+}
+
+void fx_layout_discrete_controls(std::vector<FxUiControl> &controls,
+                                 std::size_t begin, std::size_t end, float x0,
+                                 float width, float gap) {
+    float x = x0;
+    float y = 0.0f;
+    float row_h = 0.0f;
+    for (std::size_t i = begin; i < end; ++i) {
+        FxUiControl &item = controls[i];
+        if (x > x0 && x + item.pref_w > x0 + width) {
+            x = x0;
+            y += row_h + gap;
+            row_h = 0.0f;
+        }
+        item.x = x;
+        item.y = y;
+        item.w = std::min(item.pref_w, width);
+        item.h = item.pref_h;
+        row_h = std::max(row_h, item.h);
+        x += item.w + gap;
+    }
 }
 
 Rect ruler_scroll_button_rect(const App &app, bool right) {
@@ -1576,9 +1965,20 @@ void declare_ui(App &app) {
 
     const Rect &headers = app.layout.track_headers;
     const float sidebar_w = headers.w;
-    const std::vector<std::string> input_sources = {
-        "<Select Input>", "Input 1", "Input 2", "Input 3", "Bus 1",
-    };
+    std::vector<std::string> input_source_base = {"<Select Input>"};
+    const uint32_t jack_input_count = nw_audio_input_port_count(app.audio);
+    if (jack_input_count > 0) {
+        for (uint32_t p = 0; p < jack_input_count; ++p) {
+            if (const char *name = nw_audio_input_port_name(app.audio, p)) {
+                input_source_base.emplace_back(name);
+            }
+        }
+    } else {
+        /* Keep the familiar labels when no JACK server is available; capture
+         * falls back to the rendered mix in that mode. */
+        input_source_base.insert(input_source_base.end(),
+                                 {"Input 1", "Input 2", "Input 3", "Bus 1"});
+    }
 
     ui.begin_layer(UiLayer::Sidebar);
     for (int i = 0; i < arr.track_count(); ++i) {
@@ -1623,9 +2023,9 @@ void declare_ui(App &app) {
             widget->icon_size = 10;
         }
 
-        const float button_size = 22.0f;
-        const float button_gap = 5.0f;
-        const float button_w = button_size * 5.0f + button_gap * 4.0f;
+        const float button_size = 24.0f;
+        const float button_gap = 6.0f;
+        const float button_w = button_size * 4.0f + button_gap * 3.0f;
         const float button_x = headers.x + sidebar_w - 12.0f - button_w;
         const float button_y = row_y + 8.0f;
 
@@ -1637,8 +2037,10 @@ void declare_ui(App &app) {
                           app.fx.master = false;
                           app.fx.track = track_id;
                           app.fx.plugin_scroll = 0;
+                          app.fx.param_scroll_px = 0.0f;
+                          app.fx.plugin_scroll_px = 0.0f;
                           app.ui.close_all_popups();
-                          app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
+                          app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
                       });
             ui.toggle(solo_id.c_str(), "S",
                       rect(button_x + button_size + button_gap, button_y,
@@ -1674,12 +2076,11 @@ void declare_ui(App &app) {
             if (Widget *widget = ui.find(arm_id.c_str())) {
                 widget->value_bool = track->record_armed;
                 widget->active_color = kThemeAccentRed;
-                widget->icon_size = 12;
+                widget->icon_size = 10;
             }
             ui.icon_button(
                 delete_id.c_str(), IconId::Close,
-                rect(button_x + (button_size + button_gap) * 4.0f, button_y,
-                     button_size, button_size),
+                rect(headers.x + 12.0f, button_y, 20.0f, 20.0f),
                 [&app, track_id](Widget &) {
                     app.delete_track_id = track_id;
                     app.ui.close_all_popups();
@@ -1690,18 +2091,27 @@ void declare_ui(App &app) {
                              360.0f, 120.0f),
                         true);
                 });
+            if (Widget *widget = ui.find(delete_id.c_str())) {
+                widget->icon_size = 14;
+            }
         }
 
         if (!collapsed && row_h >= 80.0f && sidebar_w >= 150.0f) {
             const std::string display = track->input_source_name.empty()
                 ? "<Select Input>" : track->input_source_name;
+            std::vector<std::string> input_sources = input_source_base;
+            if (display != "<Select Input>" &&
+                std::find(input_sources.begin(), input_sources.end(), display) ==
+                    input_sources.end()) {
+                input_sources.insert(input_sources.begin() + 1, display);
+            }
             ui.menu(input_id.c_str(), display.c_str(),
                     rect(headers.x + 12.0f, row_y + 48.0f,
                          sidebar_w - 24.0f, 28.0f),
                     input_popup.c_str());
 
             if (ui.popup_open(input_popup.c_str())) {
-                const Rect popup = rect(headers.x + 12.0f, row_y + 76.0f,
+                const Rect popup = rect(headers.x + 12.0f, row_y + 80.0f,
                                         sidebar_w - 24.0f, 120.0f);
                 ui.begin_popup(input_popup.c_str(), popup);
                 int selected = -1;
@@ -1711,20 +2121,21 @@ void declare_ui(App &app) {
                 ui.list(input_list_id.c_str(), input_sources, selected,
                         rect(popup.x + 4.0f, popup.y + 4.0f,
                              popup.w - 8.0f, popup.h - 8.0f),
-                        [&app, track_id, input_popup](Widget &widget) {
-                            if (widget.selected_item >= 0) {
-                                const std::size_t item =
-                                    static_cast<std::size_t>(widget.selected_item);
-                                static const char *const names[] = {
-                                    "<Select Input>", "Input 1", "Input 2",
-                                    "Input 3", "Bus 1",
-                                };
-                                if (item < sizeof(names) / sizeof(names[0])) {
-                                    TrackModel *model = find_track_model(app, track_id);
-                                    if (model) {
-                                        model->input_source_name = names[item];
-                                        publish_project(app);
-                                    }
+                        [&app, track_id, input_popup, input_sources](Widget &widget) {
+                            if (widget.selected_item >= 0 &&
+                                static_cast<std::size_t>(widget.selected_item) <
+                                    input_sources.size()) {
+                                const std::string &source =
+                                    input_sources[static_cast<std::size_t>(
+                                        widget.selected_item)];
+                                TrackModel *model = find_track_model(app, track_id);
+                                if (model) {
+                                    model->input_source_name = source;
+                                    nw_audio_set_track_input(
+                                        app.audio, track_id,
+                                        source == "<Select Input>"
+                                            ? nullptr : source.c_str());
+                                    publish_project(app);
                                 }
                             }
                             app.ui.close_popup(input_popup.c_str());
@@ -1776,8 +2187,10 @@ void declare_ui(App &app) {
                       app.fx.master = true;
                       app.fx.track = kInvalidStableId;
                       app.fx.plugin_scroll = 0;
+                      app.fx.param_scroll_px = 0.0f;
+                      app.fx.plugin_scroll_px = 0.0f;
                       app.ui.close_all_popups();
-                      app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
+                      app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
                   });
         ui.slider(master_vol_id.c_str(), "Vol",
                   rect(headers.x + 12.0f, master.y + master.h - 26.0f,
@@ -1862,13 +2275,18 @@ void declare_ui(App &app) {
     add_transport_icon("transport.stop", IconId::Stop,
                        x + 2.0f * (wide + gap), wide, kMediaIcon, false,
                        kThemeAccent, [&app](Widget &) {
+                           if (app.recording) finish_recording(app);
                            nw_audio_set_playing(app.audio, 0);
                            nw_audio_reset(app.audio);
                        });
     add_transport_icon("transport.record", IconId::Record,
                        x + 3.0f * (wide + gap), wide, kMediaIcon,
                        app.recording, kThemeAccentRed, [&app](Widget &) {
-                           app.recording = !app.recording;
+                           if (app.recording) {
+                               finish_recording(app);
+                           } else {
+                               start_recording(app);
+                           }
                        });
     const float add_track_x = x + 4.0f * (wide + gap);
     const float metronome_x = add_track_x + small + gap;
@@ -2146,12 +2564,16 @@ void declare_ui(App &app) {
 
     if (ui.popup_open("fx.rack")) {
         const Rect rack = fx_rack_rect(app);
-        ui.begin_popup("fx.rack", rack, true);
+        ui.begin_popup("fx.rack", rack, true, PopupSurface::Panel);
         std::vector<FxEntry> *chain = fx_chain_for(app);
         if (!chain) {
             app.fx.open = false;
             app.ui.close_popup("fx.rack");
         } else {
+            const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
+                                   rack.w - 12.0f, rack.h - 12.0f);
+            const Rect header = rect(body.x + 4.0f, body.y + 4.0f,
+                                     body.w - 8.0f, 26.0f);
             const std::string title = app.fx.master
                 ? "FX Rack - Master"
                 : "FX Rack - Track " +
@@ -2162,22 +2584,34 @@ void declare_ui(App &app) {
                           return std::size_t(1);
                       }());
             ui.button("fx.rack.title", title.c_str(),
-                      rect(rack.x + 10.0f, rack.y + 6.0f,
-                           rack.w - 96.0f, 26.0f));
-            if (Widget *widget = ui.find("fx.rack.title")) widget->enabled = false;
+                      rect(header.x + 2.0f, header.y,
+                           header.w - 86.0f, header.h));
+            if (Widget *widget = ui.find("fx.rack.title")) {
+                widget->enabled = false;
+                widget->transparent = true;
+                widget->align_left = true;
+                widget->font = FontId::Medium;
+                widget->text_color = kThemeText;
+            }
             ui.button("fx.rack.close", "Close",
-                      rect(rack.x + rack.w - 82.0f, rack.y + 6.0f, 72.0f, 26.0f),
+                      rect(header.x + header.w - 76.0f, header.y,
+                           76.0f, header.h),
                       [&app](Widget &) {
                           app.fx.open = false;
                           app.ui.close_popup("fx.rack");
                       });
+            if (Widget *widget = ui.find("fx.rack.close")) {
+                widget->font = FontId::Medium;
+            }
 
-            const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
-                                   rack.w - 12.0f, rack.h - 12.0f);
             const float plugins_h = rack.h * 0.24f;
             const float plugins_y = body.y + body.h - 4.0f - plugins_h;
-            const float top_y = body.y + 42.0f;
-            const float panel_h = std::max(60.0f, plugins_y - top_y - 10.0f);
+            /* Legacy: header, 12px gap, 18px section labels, then the panels.
+             * The parameter panel ends 20px above the plugin label (18px label,
+             * 2px lead, 6px gap). */
+            const float section_label_y = body.y + 42.0f;
+            const float top_y = section_label_y + 20.0f;
+            const float panel_h = std::max(60.0f, plugins_y - top_y - 26.0f);
             const float chain_w = 340.0f;
             const Rect chain_rect = rect(body.x + 4.0f, top_y, chain_w, panel_h);
             const Rect params_rect = rect(body.x + chain_w + 10.0f, top_y,
@@ -2188,32 +2622,49 @@ void declare_ui(App &app) {
 
             Widget &chain_bg = ui.button("fx.rack.chain.bg", "", chain_rect);
             chain_bg.enabled = false;
+            chain_bg.transparent = true;
             Widget &params_bg = ui.button("fx.rack.params.bg", "", params_rect);
             params_bg.enabled = false;
+            params_bg.transparent = true;
             Widget &plugins_bg = ui.button("fx.rack.plugins.bg", "", plugins_rect);
             plugins_bg.enabled = false;
+            plugins_bg.transparent = true;
 
+            auto add_dim_label = [&ui](const char *id, const char *text,
+                                       Rect label_rect,
+                                       FontId font = FontId::Medium) {
+                ui.button(id, text, label_rect);
+                if (Widget *widget = ui.find(id)) {
+                    widget->enabled = false;
+                    widget->transparent = true;
+                    widget->align_left = true;
+                    widget->font = font;
+                    widget->text_color = kThemeTextDim;
+                }
+            };
             char chain_label[64];
             std::snprintf(chain_label, sizeof(chain_label), "FX CHAIN (%zu/%d)",
                           chain->size(), MAX_TRACK_FX);
-            ui.button("fx.rack.chain.label", chain_label,
-                      rect(chain_rect.x, body.y + 36.0f,
-                           chain_rect.w, 20.0f));
-            if (Widget *widget = ui.find("fx.rack.chain.label")) widget->enabled = false;
-            ui.button("fx.rack.params.label", "PARAMETERS",
-                      rect(params_rect.x, body.y + 36.0f,
-                           params_rect.w, 20.0f));
-            if (Widget *widget = ui.find("fx.rack.params.label")) widget->enabled = false;
-            ui.button("fx.rack.plugins.label", "AVAILABLE PLUGINS - CLICK TO ADD",
-                      rect(plugins_rect.x, plugins_rect.y - 22.0f,
-                           plugins_rect.w, 20.0f));
-            if (Widget *widget = ui.find("fx.rack.plugins.label")) widget->enabled = false;
+            add_dim_label("fx.rack.chain.label", chain_label,
+                          rect(chain_rect.x + 2.0f, section_label_y,
+                               chain_rect.w - 2.0f, 18.0f));
+            add_dim_label("fx.rack.params.label", "PARAMETERS",
+                          rect(params_rect.x + 2.0f, section_label_y,
+                               params_rect.w - 2.0f, 18.0f));
+            add_dim_label("fx.rack.plugins.label",
+                          "AVAILABLE PLUGINS - CLICK TO ADD",
+                          rect(plugins_rect.x + 2.0f, plugins_rect.y - 19.5f,
+                               plugins_rect.w - 2.0f, 18.0f));
 
             if (chain->empty()) {
                 ui.button("fx.rack.chain.empty", "Chain is empty.",
                           rect(chain_rect.x + 8.0f, chain_rect.y + 8.0f,
                                chain_rect.w - 16.0f, 24.0f));
-                if (Widget *widget = ui.find("fx.rack.chain.empty")) widget->enabled = false;
+                if (Widget *widget = ui.find("fx.rack.chain.empty")) {
+                    widget->enabled = false;
+                    widget->font = FontId::Medium;
+                    widget->text_color = kThemeTextDim;
+                }
             }
             for (std::size_t i = 0; i < chain->size() && i < MAX_TRACK_FX; ++i) {
                 const std::string key = std::to_string(app.fx.master ? 0 : app.fx.track) +
@@ -2264,7 +2715,11 @@ void declare_ui(App &app) {
                 ui.button("fx.params.empty", "No plugin selected yet.",
                           rect(params_rect.x + 8.0f, params_rect.y + 8.0f,
                                params_rect.w - 16.0f, 24.0f));
-                if (Widget *widget = ui.find("fx.params.empty")) widget->enabled = false;
+                if (Widget *widget = ui.find("fx.params.empty")) {
+                    widget->enabled = false;
+                    widget->font = FontId::Medium;
+                    widget->text_color = kThemeTextDim;
+                }
             } else {
                 const FxPluginDesc *desc = fx_plugin_for(app, fx->plugin_uri);
                 const int selected_index = app.fx.master
@@ -2281,75 +2736,214 @@ void declare_ui(App &app) {
                     }
                     return fallback;
                 };
-                int slot = 0;
+                std::string file_label;
+                if (desc && desc->accepts_path) {
+                    file_label = fx->atom_path.empty()
+                        ? "Select file..."
+                        : fs::path(fx->atom_path).filename().string();
+                }
+
+                const float avail_w =
+                    std::max(80.0f, params_rect.w - 2.0f * kFxCellPadX);
+                std::vector<FxUiControl> controls;
                 if (desc) {
-                    for (const FxControlDesc &control : desc->controls) {
-                        if (slot >= 12) break;
-                        const int col = slot % 3;
-                        const int row = slot / 3;
-                        const float cx = params_rect.x + 10.0f +
-                                         static_cast<float>(col) * 120.0f;
-                        const float cy = params_rect.y + 10.0f +
-                                         static_cast<float>(row) * 124.0f;
-                        if (control.min_value < control.max_value && !control.trigger) {
-                            const float current =
-                                port_value_for(control, control.default_value);
-                            char value[32];
-                            std::snprintf(value, sizeof(value), "%.2f", current);
-                            const std::string id = "fx.param." +
-                                std::to_string(app.fx.master ? 0 : app.fx.track) + "." +
-                                std::to_string(selected_index) + "." +
-                                control.symbol;
-                            ui.vslider(id.c_str(), value,
-                                       rect(cx, cy, 34.0f, 92.0f),
-                                       control.min_value, control.max_value,
-                                       current,
-                                       [&app, fx, control](Widget &widget) {
-                                           set_fx_port(app, fx, control, widget.value);
-                                       });
-                        } else {
-                            bool active = false;
-                            for (const FxPort &port : fx->ports) {
-                                if (port.symbol == control.symbol) {
-                                    active = port.value > 0.5f;
-                                    break;
-                                }
-                            }
-                            ui.toggle(("fx.toggle." +
-                                       std::to_string(app.fx.master ? 0 : app.fx.track) +
-                                       "." + std::to_string(selected_index) + "." +
-                                       control.symbol).c_str(),
-                                      control.name.c_str(),
-                                      rect(cx, cy, 108.0f, 24.0f), active,
-                                      kThemeAccentGreen,
-                                      [&app, fx, control](Widget &widget) {
-                                          set_fx_port(app, fx, control,
-                                                      widget.value_bool ? 1.0f : 0.0f);
-                                      });
+                    controls = fx_collect_ui_controls(app.renderer, *desc, *fx,
+                                                      avail_w, file_label);
+                }
+                std::size_t fader_end = 0;
+                while (fader_end < controls.size() &&
+                       controls[fader_end].kind == FxUiControlKind::Fader) {
+                    ++fader_end;
+                }
+                const bool has_discrete = fader_end < controls.size();
+                const float fader_area = fader_end > 0 && has_discrete
+                    ? static_cast<float>(static_cast<int>(avail_w) * 70 / 100)
+                    : avail_w;
+                fx_layout_fader_cards(controls, 0, fader_end, 0.0f, fader_area,
+                                      kFxFaderGap);
+                if (has_discrete) {
+                    fx_layout_discrete_controls(
+                        controls, fader_end, controls.size(),
+                        fader_area + kFxGroupGap,
+                        std::max(40.0f, avail_w - fader_area - kFxGroupGap),
+                        kFxControlGap);
+                }
+
+                float param_content_h = 0.0f;
+                for (const FxUiControl &item : controls) {
+                    param_content_h = std::max(param_content_h,
+                                               item.y + item.h);
+                }
+                /* Microui's content size includes trailing layout spacing and
+                 * container padding that the fixed-card layout does not declare.
+                 * The offset reproduces the frozen build's scrollbar proportions. */
+                const float param_scroll_content_h = param_content_h + 71.0f;
+                const float param_scroll_max =
+                    std::max(0.0f, param_scroll_content_h - params_rect.h);
+                app.fx.param_scroll_px = std::max(
+                    0.0f, std::min(app.fx.param_scroll_px, param_scroll_max));
+
+                /* The legacy panel adds its 6px container padding before the
+                 * 12px cell padding used by the control collector. Its scroll
+                 * offset then shifts all controls inside the panel. */
+                const float origin_x = params_rect.x + 6.0f;
+                const float origin_y = params_rect.y + 6.0f -
+                                       app.fx.param_scroll_px;
+                const std::string id_prefix =
+                    "fx.param." +
+                    std::to_string(app.fx.master ? 0 : app.fx.track) + "." +
+                    std::to_string(selected_index) + ".";
+                const float scale_button_h =
+                    app.renderer.text_height(FontId::Small) + 2.0f * kFxButtonPadY;
+
+                for (std::size_t i = 0; i < controls.size(); ++i) {
+                    const FxUiControl &item = controls[i];
+                    const FxControlDesc *control = item.control;
+                    const std::string id =
+                        id_prefix + std::to_string(i) + "." +
+                        (control ? control->symbol : "file");
+
+                    switch (item.kind) {
+                    case FxUiControlKind::Fader: {
+                        const float current =
+                            port_value_for(*control, control->default_value);
+                        const float track_x =
+                            origin_x + item.x + (item.w - kFxFaderWidth) * 0.5f;
+                        const float track_y = origin_y + item.y + 16.0f;
+                        const float track_h = item.h - 16.0f - 20.0f;
+                        const Rect track = fx_clip_to_panel(
+                            rect(track_x, track_y, kFxFaderWidth, track_h),
+                            params_rect);
+                        if (track.w <= 0.0f || track.h <= 0.0f) break;
+                        const int precision = control->logarithmic ? 0 : -3;
+                        const std::string caption = fx_ellipsize(
+                            app.renderer, control->name,
+                            kFxFaderCardWidth - 4.0f);
+                        ui.vslider(
+                            id.c_str(), caption.c_str(),
+                            track,
+                            control->min_value, control->max_value, current,
+                            [&app, fx, control](Widget &widget) {
+                                set_fx_port(app, fx, *control, widget.value);
+                            },
+                            precision, control->logarithmic,
+                            control->step_value);
+                        break;
+                    }
+                    case FxUiControlKind::Toggle: {
+                        const float current =
+                            port_value_for(*control, control->default_value);
+                        const Rect box = fx_clip_to_panel(
+                            rect(origin_x + item.x, origin_y + item.y,
+                                 item.w, 24.0f),
+                            params_rect);
+                        if (box.w <= 0.0f || box.h <= 0.0f) break;
+                        ui.toggle(
+                            id.c_str(), control->name.c_str(),
+                            box,
+                            current > 0.5f, kThemeAccent,
+                            [&app, fx, control](Widget &widget) {
+                                set_fx_port(app, fx, *control,
+                                            widget.value_bool ? 1.0f : 0.0f);
+                            });
+                        break;
+                    }
+                    case FxUiControlKind::Scale: {
+                        const float current =
+                            port_value_for(*control, control->default_value);
+                        const Rect caption = fx_clip_to_panel(
+                            rect(origin_x + item.x, origin_y + item.y,
+                                 item.w, 18.0f),
+                            params_rect);
+                        if (caption.w > 0.0f && caption.h > 0.0f) {
+                            add_dim_label(
+                                (id + ".value").c_str(),
+                                (control->name + ": " + fx_format_g(current)).c_str(),
+                                caption, FontId::Small);
                         }
-                        ++slot;
+                        float width = 0.0f;
+                        for (const FxScalePointDesc &point : control->scale_points) {
+                            width = std::max(width,
+                                             fx_scale_button_width(app.renderer, point));
+                        }
+                        width = std::max(kFxFaderWidth,
+                                         std::min(width, item.w - 4.0f));
+                        float y = origin_y + item.y + 20.0f;
+                        for (const FxScalePointDesc &point : control->scale_points) {
+                            const Rect box = fx_clip_to_panel(
+                                rect(origin_x + item.x, y, width,
+                                     scale_button_h),
+                                params_rect);
+                            if (box.w > 0.0f && box.h > 0.0f) {
+                                const float value = point.value;
+                                const bool active =
+                                    std::fabs(current - value) < 1e-4f;
+                                ui.toggle(
+                                    (id + "." + fx_format_g(value)).c_str(),
+                                    point.label.c_str(),
+                                    box,
+                                    active, kThemeAccent,
+                                    [&app, fx, control, value](Widget &) {
+                                        set_fx_port(app, fx, *control, value);
+                                    });
+                            }
+                            y += scale_button_h + kFxButtonGap;
+                        }
+                        break;
+                    }
+                    case FxUiControlKind::Label: {
+                        const Rect box = fx_clip_to_panel(
+                            rect(origin_x + item.x, origin_y + item.y,
+                                 item.w, 20.0f),
+                            params_rect);
+                        if (box.w > 0.0f && box.h > 0.0f) {
+                            add_dim_label(id.c_str(), control->name.c_str(), box);
+                        }
+                        break;
+                    }
+                    case FxUiControlKind::File: {
+                        const Rect box = fx_clip_to_panel(
+                            rect(origin_x + item.x, origin_y + item.y,
+                                 item.w, 28.0f),
+                            params_rect);
+                        if (box.w <= 0.0f || box.h <= 0.0f) break;
+                        ui.button(
+                            id.c_str(), ("FILE: " + file_label).c_str(),
+                            box,
+                            [&app, selected_index](Widget &) {
+                                open_fx_path_popup(app, app.fx.master,
+                                                   app.fx.track, selected_index);
+                            });
+                        break;
+                    }
                     }
                 }
-                if (desc && desc->accepts_path) {
-                    const std::string path_label = fx->atom_path.empty()
-                        ? "Select file..." : fs::path(fx->atom_path).filename().string();
-                    ui.button("fx.path.open", ("FILE: " + path_label).c_str(),
-                              rect(params_rect.x + 10.0f,
-                                   params_rect.y + params_rect.h - 34.0f,
-                                   params_rect.w - 20.0f, 26.0f),
-                              [&app, selected_index](Widget &) {
-                                  open_fx_path_popup(app, app.fx.master,
-                                                     app.fx.track, selected_index);
-                              });
+
+                if (param_scroll_max > 0.0f) {
+                    ui.scrollbar(
+                        "fx.params.scroll",
+                        rect(params_rect.x + params_rect.w - 12.0f,
+                             params_rect.y, 12.0f, params_rect.h),
+                        app.fx.param_scroll_px, 0.0f, param_scroll_max, true,
+                        [&app](Widget &widget) {
+                            app.fx.param_scroll_px = widget.value;
+                        },
+                        param_scroll_content_h > 0.0f
+                            ? params_rect.h / param_scroll_content_h : 1.0f);
                 }
             }
 
-            const Rect plugins_inner = rect(plugins_rect.x + 4.0f,
-                                             plugins_rect.y + 4.0f,
-                                             plugins_rect.w - 8.0f,
-                                             plugins_rect.h - 8.0f);
+            /* mu_begin_panel() insets its body by 6px, and mu_layout_row()
+             * advances by the item size plus the 4px style spacing. */
+            const Rect plugins_inner = rect(plugins_rect.x + 6.0f,
+                                             plugins_rect.y + 6.0f,
+                                             plugins_rect.w - 12.0f,
+                                             plugins_rect.h - 12.0f);
             const FxPluginGrid plugin_grid = fx_plugin_grid(app);
             app.fx.plugin_scroll = plugin_grid.scroll;
+            app.fx.plugin_scroll_px = std::max(
+                0.0f, std::min(app.fx.plugin_scroll_px,
+                               static_cast<float>(plugin_grid.scroll_max_px)));
 
             if (app.plugins.empty()) {
                 ui.button("fx.plugins.empty", "No LV2 plugins found.",
@@ -2357,6 +2951,8 @@ void declare_ui(App &app) {
                                plugins_inner.w - 8.0f, 24.0f));
                 if (Widget *widget = ui.find("fx.plugins.empty")) {
                     widget->enabled = false;
+                    widget->font = FontId::Medium;
+                    widget->text_color = kThemeTextDim;
                 }
             } else {
                 for (int row = 0; row < plugin_grid.max_rows; ++row) {
@@ -2369,40 +2965,42 @@ void declare_ui(App &app) {
                         }
                         const FxPluginDesc &plugin =
                             app.plugins[static_cast<std::size_t>(index)];
-                        std::string label = plugin.name;
-                        if (!plugin.author.empty() &&
-                            label.size() + plugin.author.size() + 3 <= 48) {
-                            label += " - " + plugin.author;
-                        }
+                        const std::string &label = plugin.name;
                         const std::string id = "fx.plugin." +
                                                std::to_string(index);
-                        ui.button(id.c_str(), label.c_str(),
-                                  rect(plugins_inner.x +
-                                           static_cast<float>(col) * 340.0f,
-                                       plugins_inner.y +
-                                           static_cast<float>(row) * 26.0f,
-                                       340.0f, 24.0f),
-                                  [&app, index](Widget &) {
-                                      add_fx(app,
-                                             app.plugins[
-                                                 static_cast<std::size_t>(index)].uri);
-                                  });
+                        const Rect box = fx_clip_to_panel(
+                            rect(plugins_inner.x +
+                                     static_cast<float>(col) * 344.0f,
+                                 plugins_inner.y -
+                                     app.fx.plugin_scroll_px +
+                                     static_cast<float>(row) * 30.0f,
+                                 340.0f, 26.0f),
+                            plugins_rect);
+                        if (box.w <= 0.0f || box.h <= 0.0f) continue;
+                        ui.button(
+                            id.c_str(), label.c_str(), box,
+                            [&app, index](Widget &) {
+                                add_fx(app,
+                                       app.plugins[
+                                           static_cast<std::size_t>(index)].uri);
+                            });
+                        if (Widget *widget = ui.find(id.c_str())) {
+                            widget->align_left = true;
+                        }
                     }
                 }
 
-                if (plugin_grid.max_scroll > 0) {
-                    ui.scrollbar("fx.plugins.scroll",
-                                 rect(plugins_inner.x + plugins_inner.w - 8.0f,
-                                      plugins_inner.y, 8.0f, plugins_inner.h),
-                                 static_cast<float>(plugin_grid.scroll), 0.0f,
-                                 static_cast<float>(plugin_grid.max_scroll),
-                                 true,
-                                 [&app](Widget &widget) {
-                                     app.fx.plugin_scroll = static_cast<int>(
-                                         std::lround(widget.value));
-                                 },
-                                 static_cast<float>(plugin_grid.max_rows) /
-                                     static_cast<float>(plugin_grid.rows));
+                if (plugin_grid.scroll_max_px > 0) {
+                    ui.scrollbar(
+                        "fx.plugins.scroll",
+                        rect(plugins_rect.x + plugins_rect.w - 12.0f,
+                             plugins_rect.y, 12.0f, plugins_rect.h),
+                        app.fx.plugin_scroll_px, 0.0f,
+                        static_cast<float>(plugin_grid.scroll_max_px), true,
+                        [&app](Widget &widget) {
+                            app.fx.plugin_scroll_px = widget.value;
+                        },
+                        plugin_grid.visible_ratio);
                 }
             }
         }
@@ -2667,13 +3265,22 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     frame_mouse_position(window, *app, &fx, &fy);
 
     /* The FX plugin grid is the one place that keeps standard wheel direction:
-     * up moves toward the first row, down moves toward later rows. */
+     * up moves toward the first row, down moves toward later rows. The panel
+     * itself scrolls in pixels, as in the legacy microui container. */
     if (app->ui.popup_open("fx.rack") &&
         point_in(fx_plugins_rect(*app), fx, fy)) {
         const FxPluginGrid grid = fx_plugin_grid(*app);
-        const int delta = yoffset > 0.0 ? -1 : (yoffset < 0.0 ? 1 : 0);
-        app->fx.plugin_scroll = std::max(0, std::min(
-            grid.scroll + delta, grid.max_scroll));
+        if (grid.scroll_max_px > 0) {
+            const float delta = yoffset > 0.0 ? -4.0f
+                                : (yoffset < 0.0 ? 4.0f : 0.0f);
+            app->fx.plugin_scroll_px = std::max(
+                0.0f, std::min(app->fx.plugin_scroll_px + delta,
+                               static_cast<float>(grid.scroll_max_px)));
+        } else {
+            const int delta = yoffset > 0.0 ? -1 : (yoffset < 0.0 ? 1 : 0);
+            app->fx.plugin_scroll = std::max(0, std::min(
+                grid.scroll + delta, grid.max_scroll));
+        }
         return;
     }
 
@@ -2806,6 +3413,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "Could not publish audio snapshot: %s\n",
                      publish_error.c_str());
     }
+    apply_track_inputs(app);
     bind_ui_shortcuts(app);
     load_fx_plugins(app);
     refresh_recent_projects(app);
@@ -2855,6 +3463,8 @@ int main(int argc, char **argv) {
             app.fx.master = false;
             app.fx.track = app.project.tracks.front().id;
             app.fx.plugin_scroll = 0;
+            app.fx.param_scroll_px = 0.0f;
+            app.fx.plugin_scroll_px = 0.0f;
             const std::string uri =
                 std::strcmp(fx, "polysynth") == 0
                     ? "https://grumpydog.dev/plugins/polysynth" : fx;
@@ -2867,7 +3477,7 @@ int main(int argc, char **argv) {
                 publish_project(app);
             }
             app.ui.close_all_popups();
-            app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
+            app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
         }
     }
 
@@ -3006,6 +3616,16 @@ int main(int argc, char **argv) {
         if (app.bridge) app.bridge->reclaim();
         nw::perf_end_sample("publish");
 
+        if (now - app.last_input_refresh >= 1.0) {
+            nw_audio_refresh_input_ports(app.audio);
+            app.last_input_refresh = now;
+        }
+        if (app.recording) {
+            const bool publish_record =
+                now - app.last_record_publish >= 0.2;
+            drain_recordings(app, publish_record);
+        }
+
         nw::perf_begin_sample();
         if (app.midi && app.midi->is_open()) {
             app.midi->layout(app.fb_width, app.fb_height);
@@ -3139,6 +3759,7 @@ int main(int argc, char **argv) {
         app.prev_mouse_down = mouse_down;
     }
 
+    if (app.recording) finish_recording(app);
     if (app.midi && app.midi->is_open()) stop_midi_preview(app);
     if (app.bridge) app.bridge->unpublish();
     nw_audio_destroy(app.audio);

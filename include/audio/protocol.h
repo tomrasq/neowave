@@ -33,6 +33,7 @@ typedef enum NwAudioCommandKind {
     NW_AUDIO_CMD_SET_FX_PORT,
     NW_AUDIO_CMD_SET_MIDI_PREVIEW,
     NW_AUDIO_CMD_SEEK_MIDI_PREVIEW,
+    NW_AUDIO_CMD_SET_RECORDING,
 } NwAudioCommandKind;
 
 typedef struct NwAudioCommand {
@@ -96,6 +97,10 @@ typedef struct NwAudioCommand {
             uint64_t clip_id;
             int32_t start_tick;
         } preview;
+
+        struct {
+            bool recording;
+        } record;
     } payload;
 } NwAudioCommand;
 
@@ -108,6 +113,7 @@ typedef struct NwAudioSnapshot {
     double tempo;
     uint32_t sample_rate;
     bool playing;
+    bool recording;
     float meter_l;
     float meter_r;
     bool preview_active;

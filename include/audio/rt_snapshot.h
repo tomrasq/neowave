@@ -69,6 +69,11 @@ typedef struct NwRtTrack {
     const NwRtClip *clips;
     uint32_t clip_count;
     NwRtFxChain fx;
+
+    /* Recording metadata. The audio thread uses record_armed to decide which
+     * tracks to capture; input_source_name is kept for diagnostics/UI parity. */
+    bool record_armed;
+    const char *input_source_name;
 } NwRtTrack;
 
 typedef struct NwRtProject {

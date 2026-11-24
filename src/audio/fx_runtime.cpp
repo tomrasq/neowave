@@ -7,6 +7,7 @@
 #include <lv2/core/lv2.h>
 #include <lv2/midi/midi.h>
 #include <lv2/patch/patch.h>
+#include <lv2/port-props/port-props.h>
 #include <lv2/state/state.h>
 #include <lv2/urid/urid.h>
 #include <lv2/worker/worker.h>
@@ -185,6 +186,9 @@ extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
     LilvNode *atom_port = lilv_new_uri(world, LV2_ATOM__AtomPort);
     LilvNode *midi_event = lilv_new_uri(world, LV2_MIDI__MidiEvent);
     LilvNode *trigger_prop = lilv_new_uri(world, "http://lv2plug.in/ns/lv2core#trigger");
+    LilvNode *toggled_class = lilv_new_uri(world, LV2_CORE__toggled);
+    LilvNode *integer_class = lilv_new_uri(world, LV2_CORE__integer);
+    LilvNode *log_prop = lilv_new_uri(world, LV2_PORT_PROPS__logarithmic);
 
     uint32_t written = 0;
     for (LilvIter *it = lilv_plugins_begin(plugins);
@@ -252,6 +256,41 @@ extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
             }
             control.is_trigger =
                 trigger_prop && lilv_port_has_property(plugin, port, trigger_prop);
+            control.is_toggled =
+                toggled_class && lilv_port_is_a(plugin, port, toggled_class);
+            control.is_logarithmic =
+                log_prop && lilv_port_has_property(plugin, port, log_prop);
+            control.step_value = integer_class &&
+                                         lilv_port_is_a(plugin, port, integer_class)
+                                     ? 1.0f
+                                     : 0.0f;
+
+            LilvScalePoints *scale_points = lilv_port_get_scale_points(plugin, port);
+            if (scale_points) {
+                for (LilvIter *sp_it = lilv_scale_points_begin(scale_points);
+                     !lilv_scale_points_is_end(scale_points, sp_it) &&
+                     control.scale_point_count < NW_FX_MAX_SCALE_POINTS;
+                     sp_it = lilv_scale_points_next(scale_points, sp_it)) {
+                    const LilvScalePoint *point =
+                        lilv_scale_points_get(scale_points, sp_it);
+                    const LilvNode *value = lilv_scale_point_get_value(point);
+                    const LilvNode *label = lilv_scale_point_get_label(point);
+                    NwFxScalePoint &dst =
+                        control.scale_points[control.scale_point_count++];
+                    dst.value = value ? lilv_node_as_float(value) : 0.0f;
+                    if (label && lilv_node_as_string(label)) {
+                        std::snprintf(dst.label, sizeof(dst.label), "%s",
+                                      lilv_node_as_string(label));
+                    } else if (value) {
+                        std::snprintf(dst.label, sizeof(dst.label), "%g",
+                                      static_cast<double>(lilv_node_as_float(value)));
+                    } else {
+                        dst.label[0] = '\0';
+                    }
+                }
+                lilv_scale_points_free(scale_points);
+            }
+
             if (def) lilv_node_free(def);
             if (min) lilv_node_free(min);
             if (max) lilv_node_free(max);
@@ -266,6 +305,9 @@ extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
     lilv_node_free(atom_port);
     lilv_node_free(midi_event);
     lilv_node_free(trigger_prop);
+    lilv_node_free(toggled_class);
+    lilv_node_free(integer_class);
+    lilv_node_free(log_prop);
     return written;
 }
 
