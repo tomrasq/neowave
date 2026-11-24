@@ -309,9 +309,14 @@ void draw_track_headers(Renderer &renderer, const Arrangement &arrangement,
 
         std::string name = arrangement.track(i).name;
         if (name.size() > 14) name.resize(14);
-        /* The legacy header reserves the left 40px for the delete icon. */
-        renderer.text(t.x + 44.0f, y + 9.0f, name.c_str(),
-                      kThemeText, FontId::Small);
+        /* Vertically center the title with the header button row
+         * (kTrackHeaderTopOffset + kTrackHeaderButtonSize / 2), matching
+         * the delete/FX/solo/mute/arm buttons drawn in src/main.cpp. */
+        const float title_y =
+            y + kTrackHeaderTopOffset + kTrackHeaderButtonSize * 0.5f -
+            renderer.text_height(FontId::Small) * 0.5f;
+        renderer.text(t.x + 44.0f, title_y, name.c_str(), kThemeText,
+                      FontId::Small);
     }
 }
 
