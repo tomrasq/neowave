@@ -54,11 +54,22 @@ struct NwAudioEngine {
     bool midi_reset_pending;
     bool fx_panic_pending;
 
+    /* Independent MIDI editor preview. These fields are only mutated by
+     * command processing on the audio thread; the UI queues value commands. */
+    _Atomic int preview_active;
+    _Atomic uint64_t preview_track_id;
+    _Atomic uint64_t preview_clip_id;
+    _Atomic int64_t preview_frame;
+    NwMidiHeld preview_held;
+    bool preview_panic_pending;
+
     NwMidiEventSink midi_sink;
     void *midi_user;
 
     float track_l[NW_AUDIO_MAX_RENDER_FRAMES];
     float track_r[NW_AUDIO_MAX_RENDER_FRAMES];
+    float preview_l[NW_AUDIO_MAX_RENDER_FRAMES];
+    float preview_r[NW_AUDIO_MAX_RENDER_FRAMES];
     NwMidiBatch batch;
 
     float manual_left[NW_AUDIO_MAX_RENDER_FRAMES];
@@ -98,6 +109,34 @@ static double effective_tempo(const NwAudioEngine *engine,
 static int64_t seconds_to_frames(double seconds, uint32_t rate) {
     if (seconds < 0.0) seconds = 0.0;
     return (int64_t)(seconds * (double)rate + 0.5);
+}
+
+static int64_t preview_ticks_to_frames(const NwAudioEngine *engine,
+                                       const NwRtProject *project, int tick) {
+    if (tick <= 0) return 0;
+    const double tempo = effective_tempo(engine, project);
+    if (tempo <= 0.0) return 0;
+    return seconds_to_frames((double)tick * 60.0 /
+                                 (NW_AUDIO_MIDI_PPQ * tempo),
+                             effective_rate(engine, project));
+}
+
+static int preview_frames_to_tick(const NwAudioEngine *engine,
+                                  const NwRtProject *project, int64_t frame) {
+    if (frame <= 0) return 0;
+    const double tempo = effective_tempo(engine, project);
+    const uint32_t rate = effective_rate(engine, project);
+    if (tempo <= 0.0 || rate == 0) return 0;
+    const double ticks = (double)frame / (double)rate * tempo * NW_AUDIO_MIDI_PPQ /
+                         60.0;
+    if (ticks <= 0.0) return 0;
+    return (int)(ticks + 0.5);
+}
+
+static void store_preview_frame(NwAudioEngine *engine, int tick) {
+    const int64_t frame = preview_ticks_to_frames(
+        engine, current_project(engine), tick);
+    atomic_store_explicit(&engine->preview_frame, frame, memory_order_relaxed);
 }
 
 static bool command_dequeue(NwAudioEngine *engine, NwAudioCommand *out) {
@@ -215,6 +254,29 @@ static void process_commands(NwAudioEngine *engine) {
         case NW_AUDIO_CMD_FLUSH_VOICES:
             engine->midi_reset_pending = true;
             reset_held_voices(engine);
+            nw_midi_held_reset(&engine->preview_held);
+            engine->preview_panic_pending = true;
+            break;
+        case NW_AUDIO_CMD_SET_MIDI_PREVIEW:
+            atomic_store_explicit(&engine->preview_active,
+                                  command.payload.preview.active ? 1 : 0,
+                                  memory_order_relaxed);
+            if (command.payload.preview.active) {
+                atomic_store_explicit(&engine->preview_track_id,
+                                      command.payload.preview.track_id,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&engine->preview_clip_id,
+                                      command.payload.preview.clip_id,
+                                      memory_order_relaxed);
+                store_preview_frame(engine, command.payload.preview.start_tick);
+            }
+            nw_midi_held_reset(&engine->preview_held);
+            engine->preview_panic_pending = true;
+            break;
+        case NW_AUDIO_CMD_SEEK_MIDI_PREVIEW:
+            store_preview_frame(engine, command.payload.preview.start_tick);
+            nw_midi_held_reset(&engine->preview_held);
+            engine->preview_panic_pending = true;
             break;
         case NW_AUDIO_CMD_PUBLISH_CLIP:
         case NW_AUDIO_CMD_REMOVE_CLIP:
@@ -249,6 +311,10 @@ static void publish_status(NwAudioEngine *engine, const NwRtProject *project,
         atomic_load_explicit(&engine->playing, memory_order_relaxed) != 0;
     engine->status.meter_l = peak_l;
     engine->status.meter_r = peak_r;
+    engine->status.preview_active =
+        atomic_load_explicit(&engine->preview_active, memory_order_relaxed) != 0;
+    engine->status.preview_frame = (uint64_t)atomic_load_explicit(
+        &engine->preview_frame, memory_order_relaxed);
 
     atomic_store_explicit(&engine->status_seq, seq + 2,
                           memory_order_release);
@@ -478,6 +544,135 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
     dispatch_batch(engine);
 }
 
+static const NwRtTrack *find_preview_track(const NwAudioEngine *engine,
+                                            const NwRtProject *project) {
+    if (!project) return NULL;
+    const uint64_t id = atomic_load_explicit(&engine->preview_track_id,
+                                             memory_order_relaxed);
+    if (id == 0) return NULL;
+    for (uint32_t i = 0; i < project->track_count && i < NW_AUDIO_MAX_TRACKS; ++i) {
+        if (project->tracks[i].id == id) return &project->tracks[i];
+    }
+    return NULL;
+}
+
+static const NwRtClip *find_preview_clip(const NwAudioEngine *engine,
+                                         const NwRtTrack *track) {
+    if (!track) return NULL;
+    const uint64_t id = atomic_load_explicit(&engine->preview_clip_id,
+                                             memory_order_relaxed);
+    if (id == 0) return NULL;
+    for (uint32_t i = 0; i < track->clip_count; ++i) {
+        if (track->clips[i].id == id && track->clips[i].kind == NW_RT_CLIP_MIDI) {
+            return &track->clips[i];
+        }
+    }
+    return NULL;
+}
+
+static void render_preview_segment(NwAudioEngine *engine,
+                                   const NwRtProject *project,
+                                   const NwRtTrack *track,
+                                   const NwRtClip *clip, int64_t range_start,
+                                   uint32_t frames, uint32_t out_offset,
+                                   uint32_t event_offset, bool panic,
+                                   float *left, float *right) {
+    const uint32_t rate = effective_rate(engine, project);
+    const double tempo = effective_tempo(engine, project);
+    const uint32_t absolute_offset = event_offset + out_offset;
+
+    memset(engine->preview_l, 0, sizeof(float) * frames);
+    memset(engine->preview_r, 0, sizeof(float) * frames);
+
+    NwMidiBatch events;
+    nw_midi_batch_clear(&events);
+    if (panic) nw_midi_emit_panic(&events, absolute_offset);
+    NwMidiClipView view;
+    view.start_sample = 0;
+    view.offset_samples = 0;
+    view.active_length = clip->active_length;
+    view.midi = clip->midi;
+    nw_midi_collect(&view, range_start, frames, tempo, rate,
+                    &engine->preview_held, absolute_offset, &events);
+    dispatch_to_sink(engine, &events);
+
+    if (track->fx.process) {
+        NwMidiBatch fx_events;
+        nw_midi_batch_clear(&fx_events);
+        for (uint32_t i = 0; i < events.count; ++i) {
+            uint32_t local = events.events[i].frame >= absolute_offset
+                                 ? events.events[i].frame - absolute_offset
+                                 : 0;
+            if (local >= frames) local = frames - 1;
+            nw_midi_batch_add(&fx_events, local, events.events[i].status,
+                              events.events[i].pitch,
+                              events.events[i].velocity,
+                              events.events[i].order);
+        }
+        nw_midi_batch_sort(&fx_events);
+        track->fx.process(track->fx.runtime, engine->preview_l,
+                          engine->preview_r, frames, fx_events.events,
+                          fx_events.count);
+    }
+
+    float volume = track->volume;
+    float vol_l = track->vol_l;
+    float vol_r = track->vol_r;
+    bool muted = false;
+    bool solo = false;
+    apply_mix_override(engine, track, &volume, &vol_l, &vol_r, &muted, &solo);
+    /* Preview intentionally ignores mute/solo, matching the original editor. */
+    for (uint32_t f = 0; f < frames; ++f) {
+        left[out_offset + f] += engine->preview_l[f] * volume * vol_l;
+        right[out_offset + f] += engine->preview_r[f] * volume * vol_r;
+    }
+}
+
+static void render_preview(NwAudioEngine *engine, const NwRtProject *project,
+                           uint32_t frames, uint32_t event_offset,
+                           float *left, float *right) {
+    const NwRtTrack *track = find_preview_track(engine, project);
+    const NwRtClip *clip = find_preview_clip(engine, track);
+    if (!track || !clip || clip->active_length <= 0) {
+        atomic_store_explicit(&engine->preview_frame, 0, memory_order_relaxed);
+        return;
+    }
+
+    const int64_t length = clip->active_length;
+    int64_t frame = atomic_load_explicit(&engine->preview_frame,
+                                         memory_order_relaxed);
+    if (frame < 0 || frame >= length) frame = 0;
+
+    uint32_t done = 0;
+    while (done < frames) {
+        if (frame >= length) {
+            frame = 0;
+            nw_midi_held_reset(&engine->preview_held);
+            engine->preview_panic_pending = true;
+        }
+        const int64_t remaining = length - frame;
+        uint32_t segment = frames - done;
+        if ((int64_t)segment > remaining) segment = (uint32_t)remaining;
+        const bool panic = engine->preview_panic_pending;
+        engine->preview_panic_pending = false;
+        render_preview_segment(engine, project, track, clip, frame, segment,
+                               done, event_offset, panic, left, right);
+        frame += segment;
+        done += segment;
+    }
+    atomic_store_explicit(&engine->preview_frame, frame, memory_order_relaxed);
+
+    if (project && project->master_fx.process) {
+        project->master_fx.process(project->master_fx.runtime, left, right,
+                                   frames, NULL, 0);
+    }
+    const float master = effective_master(engine, project);
+    for (uint32_t f = 0; f < frames; ++f) {
+        left[f] *= master;
+        right[f] *= master;
+    }
+}
+
 static void render_impl(NwAudioEngine *engine, float *left, float *right,
                         uint32_t frames, uint32_t event_offset);
 
@@ -520,6 +715,9 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
         memset(right, 0, sizeof(float) * frames);
     }
 
+    const bool preview_active =
+        atomic_load_explicit(&engine->preview_active, memory_order_relaxed) != 0;
+
     /* Panic even while stopped: a flush/seek command must clear held notes in
      * the sink immediately instead of lingering until the next play. */
     if (engine->midi_reset_pending) {
@@ -528,12 +726,27 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
         engine->midi_reset_pending = false;
     }
 
+    /* Stopping preview leaves render_preview() unused, so its queued panic
+     * would otherwise never reach the sink. Emit it here without touching the
+     * transport's held voices. */
+    if (!preview_active && engine->preview_panic_pending) {
+        NwMidiBatch batch;
+        nw_midi_batch_clear(&batch);
+        nw_midi_emit_panic(&batch, event_offset);
+        dispatch_to_sink(engine, &batch);
+        engine->preview_panic_pending = false;
+    }
+
     const bool playing =
         atomic_load_explicit(&engine->playing, memory_order_relaxed) != 0;
     float peak_l = 0.0f;
     float peak_r = 0.0f;
 
-    if (playing && project && left && right && frames > 0) {
+    /* Preview replaces transport playback for the duration of the editor
+     * session. It never touches is_playing or the transport clock. */
+    if (preview_active && project && left && right && frames > 0) {
+        render_preview(engine, project, frames, event_offset, left, right);
+    } else if (playing && project && left && right && frames > 0) {
         uint64_t position =
             atomic_load_explicit(&engine->transport_frame, memory_order_relaxed);
         uint32_t done = 0;
@@ -577,7 +790,9 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
 
         atomic_store_explicit(&engine->transport_frame, position,
                               memory_order_relaxed);
+    }
 
+    if ((preview_active || playing) && project && left && right && frames > 0) {
         for (uint32_t f = 0; f < frames; ++f) {
             const float l = fabsf(left[f]);
             const float r = fabsf(right[f]);
@@ -662,6 +877,10 @@ static NwAudioEngine *create_engine(bool allow_jack, bool warn_on_fallback) {
     atomic_init(&engine->time_signature_denominator, 4);
     atomic_init(&engine->master_override, 1.0f);
     atomic_init(&engine->master_override_valid, 0);
+    atomic_init(&engine->preview_active, 0);
+    atomic_init(&engine->preview_track_id, 0);
+    atomic_init(&engine->preview_clip_id, 0);
+    atomic_init(&engine->preview_frame, 0);
     engine->status_generation = 0;
 
 #ifdef NW_HAVE_JACK
@@ -803,6 +1022,47 @@ void nw_audio_flush_voices(NwAudioEngine *engine) {
     NwAudioCommand command = {0};
     command.kind = NW_AUDIO_CMD_FLUSH_VOICES;
     nw_audio_enqueue_command(engine, &command);
+}
+
+void nw_audio_set_midi_preview(NwAudioEngine *engine, bool active,
+                               uint64_t track_id, uint64_t clip_id,
+                               int start_tick) {
+    if (!engine) return;
+    if (!active) {
+        track_id = 0;
+        clip_id = 0;
+        start_tick = 0;
+    }
+    if (start_tick < 0) start_tick = 0;
+
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_SET_MIDI_PREVIEW;
+    command.payload.preview.active = active;
+    command.payload.preview.track_id = track_id;
+    command.payload.preview.clip_id = clip_id;
+    command.payload.preview.start_tick = start_tick;
+    nw_audio_enqueue_command(engine, &command);
+}
+
+void nw_audio_seek_midi_preview(NwAudioEngine *engine, int start_tick) {
+    if (!engine) return;
+    if (start_tick < 0) start_tick = 0;
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_SEEK_MIDI_PREVIEW;
+    command.payload.preview.start_tick = start_tick;
+    nw_audio_enqueue_command(engine, &command);
+}
+
+bool nw_audio_preview_active(const NwAudioEngine *engine) {
+    if (!engine) return false;
+    return atomic_load_explicit(&engine->preview_active, memory_order_relaxed) != 0;
+}
+
+int nw_audio_preview_tick(const NwAudioEngine *engine) {
+    if (!engine) return 0;
+    const int64_t frame = atomic_load_explicit(&engine->preview_frame,
+                                               memory_order_relaxed);
+    return preview_frames_to_tick(engine, current_project(engine), frame);
 }
 
 void nw_audio_update(NwAudioEngine *engine, double dt) {

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "audio/fx_runtime.h"
 #include "audio/project_bridge.h"
 #include "editor/editor.h"
+#include "editor/midi_editor.h"
 #include "io/project_io.h"
 #include "io/wav.h"
 #include "model/arrangement.h"
@@ -96,6 +98,23 @@ struct FxUiState {
     bool path_master = false;
     int path_index = -1;
     std::string path_buffer;
+    int plugin_scroll = 0;
+};
+
+struct MidiUiState {
+    StableId context_track_id = kInvalidStableId;
+    StableId context_clip_id = kInvalidStableId;
+    double context_time = 0.0;
+    float context_x = 0.0f;
+    float context_y = 0.0f;
+    double last_click_time = -1.0;
+    StableId last_click_track_id = kInvalidStableId;
+    StableId last_click_clip_id = kInvalidStableId;
+    std::string velocity_buffer = "100";
+    bool velocity_focused = false;
+    bool input_blocked_until_release = false;
+    double preview_seek_until = 0.0;
+    int last_preview_seek_tick = -1;
 };
 
 struct App {
@@ -103,6 +122,7 @@ struct App {
     NwAudioEngine *audio = nullptr;
     ProjectModel project;
     std::unique_ptr<Editor> editor;
+    std::unique_ptr<MidiEditor> midi;
     std::unique_ptr<AudioBridge> bridge;
 
     Renderer renderer;
@@ -137,6 +157,7 @@ struct App {
     std::vector<RecentProject> recents;
     FileBrowserState files;
     FxUiState fx;
+    MidiUiState midi_ui;
     std::vector<FxPluginDesc> plugins;
     bool metronome = false;
     std::string status;
@@ -175,6 +196,30 @@ ClipModel make_tone_clip(ProjectModel *project, double start, double duration,
     return clip;
 }
 
+ClipModel make_demo_midi_clip(ProjectModel *project, double start,
+                              double duration) {
+    ClipModel clip;
+    clip.id = project->allocate_id();
+    clip.kind = ClipKind::Midi;
+    clip.start_time = start;
+    clip.offset = 0.0;
+    clip.duration = duration;
+    clip.active_length = seconds_to_samples(duration, DEFAULT_SAMPLE_RATE);
+    clip.length_ticks = seconds_to_ticks(duration, project->tempo);
+
+    const int pitches[] = {60, 64, 67, 64};
+    for (int i = 0; i < 4; ++i) {
+        MidiNote note;
+        note.id = project->allocate_id();
+        note.start_tick = i * (NW_MIDI_PPQ / 2);
+        note.length_tick = NW_MIDI_PPQ / 2 - 60;
+        note.pitch = pitches[i];
+        note.velocity = 90 + i;
+        clip.notes.push_back(note);
+    }
+    return clip;
+}
+
 ProjectModel make_demo_project() {
     ProjectModel project;
     project.tempo = 120.0;
@@ -193,6 +238,9 @@ ProjectModel make_demo_project() {
         track.clips.push_back(make_tone_clip(&project, 0.0, 3.8, frequencies[t]));
         track.clips.push_back(make_tone_clip(&project, 4.0, 3.8,
                                              frequencies[t] * 1.5));
+        if (t == 2) {
+            track.clips.push_back(make_demo_midi_clip(&project, 8.0, 4.0));
+        }
         project.tracks.push_back(track);
     }
     return project;
@@ -207,6 +255,7 @@ void error_callback(int error, const char *description) {
 }
 
 void publish_project(App &app);
+void close_midi_editor(App &app);
 
 void apply_edit_flags(App &app, EditFlags flags) {
     if (flags == kEditNone) return;
@@ -285,11 +334,198 @@ void set_status(App &app, const std::string &message) {
     app.status_until = glfwGetTime() + 4.0;
 }
 
+bool frame_mouse_position(GLFWwindow *window, const App &app, float *out_x,
+                          float *out_y) {
+    if (!window || !out_x || !out_y) return false;
+    int window_width = 0;
+    int window_height = 0;
+    glfwGetWindowSize(window, &window_width, &window_height);
+    double mouse_x = 0.0;
+    double mouse_y = 0.0;
+    glfwGetCursorPos(window, &mouse_x, &mouse_y);
+    const float sx = window_width > 0
+        ? static_cast<float>(app.fb_width) / static_cast<float>(window_width)
+        : 1.0f;
+    const float sy = window_height > 0
+        ? static_cast<float>(app.fb_height) / static_cast<float>(window_height)
+        : 1.0f;
+    *out_x = static_cast<float>(mouse_x) * sx;
+    *out_y = static_cast<float>(mouse_y) * sy;
+    return true;
+}
+
+ClipModel *find_clip_model(App &app, StableId track_id, StableId clip_id) {
+    TrackModel *track = find_track_model(app, track_id);
+    if (!track) return nullptr;
+    for (ClipModel &clip : track->clips) {
+        if (clip.id == clip_id) return &clip;
+    }
+    return nullptr;
+}
+
+bool midi_velocity_focused(const App &app) {
+    const char *id = app.ui.focused_id();
+    return id && std::strcmp(id, "midi.velocity") == 0;
+}
+
+bool midi_toolbar_hit(const App &app, float x, float y) {
+    if (!app.midi || !app.midi->is_open()) return false;
+    const MidiToolbarRects r = midi_toolbar_layout(app.midi->window_rect());
+    return point_in(r.select, x, y) || point_in(r.pencil, x, y) ||
+           point_in(r.snap, x, y) || point_in(r.play, x, y) ||
+           point_in(r.stop, x, y) || point_in(r.velocity, x, y) ||
+           point_in(r.grid, x, y) || point_in(r.close, x, y);
+}
+
+void stop_midi_preview(App &app) {
+    if (!app.midi || !app.midi->is_open() || !app.midi->preview_on()) return;
+    app.midi->set_preview_on(false);
+    app.midi_ui.last_preview_seek_tick = -1;
+    nw_audio_set_midi_preview(app.audio, false, 0, 0, 0);
+}
+
+void start_midi_preview(App &app) {
+    if (!app.midi || !app.midi->is_open()) return;
+    const ClipModel *clip =
+        find_clip_model(app, app.midi->track_id(), app.midi->clip_id());
+    if (!clip || clip->kind != ClipKind::Midi) return;
+
+    const int tick = app.midi->playhead_tick();
+    app.midi->set_preview_on(true);
+    app.midi_ui.last_preview_seek_tick = tick;
+    app.midi_ui.preview_seek_until = glfwGetTime() + 0.10;
+    nw_audio_set_midi_preview(app.audio, true, app.midi->track_id(),
+                              app.midi->clip_id(), tick);
+}
+
+void seek_midi_preview(App &app, int tick) {
+    if (!app.midi || !app.midi->preview_on()) return;
+    app.midi_ui.preview_seek_until = glfwGetTime() + 0.10;
+    if (tick == app.midi_ui.last_preview_seek_tick) return;
+    app.midi_ui.last_preview_seek_tick = tick;
+    nw_audio_seek_midi_preview(app.audio, tick);
+}
+
+/* A note edit must reset preview-held voices even when the ruler needle has
+ * not moved, so bypass the duplicate-seek suppression used by ruler drags. */
+void reset_midi_preview(App &app) {
+    if (!app.midi || !app.midi->preview_on()) return;
+    app.midi_ui.last_preview_seek_tick = -1;
+    seek_midi_preview(app, app.midi->playhead_tick());
+}
+
+void handle_midi_input_result(App &app, const MidiInputResult &result) {
+    if (result.flags != kEditNone) {
+        apply_edit_flags(app, result.flags);
+        reset_midi_preview(app);
+    }
+    if (result.seek_preview) seek_midi_preview(app, result.seek_tick);
+}
+
+void handle_midi_key_result(App &app, const MidiKeyResult &result) {
+    if (result.flags != kEditNone) {
+        apply_edit_flags(app, result.flags);
+        reset_midi_preview(app);
+    }
+    if (result.stop_preview) stop_midi_preview(app);
+    if (result.close) close_midi_editor(app);
+}
+
+void commit_midi_velocity(App &app) {
+    if (!app.midi || !app.midi->is_open() || !app.midi->has_selection()) return;
+    app.midi->set_velocity_text(app.midi_ui.velocity_buffer);
+    const EditFlags flags = app.midi->commit_velocity();
+    app.midi_ui.velocity_buffer = app.midi->velocity_text();
+    app.ui.set_text("midi.velocity", app.midi_ui.velocity_buffer);
+    if (flags == kEditNone) return;
+    apply_edit_flags(app, flags);
+    reset_midi_preview(app);
+}
+
+void close_midi_editor(App &app) {
+    if (app.midi && app.midi->is_open()) {
+        stop_midi_preview(app);
+        app.midi->close();
+    }
+    app.ui.close_popup("midi.editor");
+    app.midi_ui.velocity_focused = false;
+    app.midi_ui.input_blocked_until_release = false;
+    app.midi_ui.last_preview_seek_tick = -1;
+    app.midi_ui.velocity_buffer = "100";
+}
+
+void open_midi_editor(App &app, StableId track_id, StableId clip_id) {
+    if (!app.midi) return;
+    close_midi_editor(app);
+    if (!app.midi->open(track_id, clip_id)) {
+        set_status(app, "Only MIDI clips can be edited here");
+        return;
+    }
+    app.midi->layout(app.fb_width, app.fb_height);
+    app.midi_ui.velocity_buffer = app.midi->velocity_text();
+    app.midi_ui.input_blocked_until_release = true;
+    app.midi_ui.preview_seek_until = glfwGetTime() + 0.10;
+    app.ui.close_all_popups();
+    app.ui.open_popup("midi.editor",
+                      rect(0.0f, 0.0f,
+                           static_cast<float>(app.fb_width),
+                           static_cast<float>(app.fb_height)),
+                      true);
+}
+
+void add_midi_clip_at_context(App &app) {
+    const StableId track_id = app.midi_ui.context_track_id;
+    if (find_track_model(app, track_id) == nullptr) {
+        app.ui.close_popup("midi.context");
+        return;
+    }
+
+    const int beats_per_bar = app.project.time_signature_numerator > 0
+        ? app.project.time_signature_numerator : 4;
+    const double bar_length = bar_seconds(beats_per_bar, app.project.tempo);
+    const double start = std::floor(app.midi_ui.context_time / bar_length) *
+                         bar_length;
+
+    ClipModel clip;
+    clip.id = app.project.allocate_id();
+    clip.kind = ClipKind::Midi;
+    clip.start_time = start;
+    clip.offset = 0.0;
+    clip.duration = bar_length;
+    clip.active_length = seconds_to_samples(bar_length,
+                                            static_cast<int>(nw_audio_sample_rate(app.audio)));
+    clip.length_ticks = bar_ticks(beats_per_bar);
+
+    std::string error;
+    apply_edit_flags(app, app.editor->add_clip(track_id, clip, &error));
+    app.ui.close_popup("midi.context");
+    if (!error.empty()) set_status(app, "Add MIDI clip failed: " + error);
+    else set_status(app, "Added MIDI clip");
+}
+
+void bounce_midi_context_clip(App &app) {
+    const StableId track_id = app.midi_ui.context_track_id;
+    const StableId clip_id = app.midi_ui.context_clip_id;
+    ClipModel *clip = find_clip_model(app, track_id, clip_id);
+    app.ui.close_popup("midi.context");
+    if (!clip || clip->kind != ClipKind::Midi) return;
+
+    app.editor->select_clip(track_id, clip_id, false);
+    stop_midi_preview(app);
+    std::string error;
+    const EditFlags flags = app.editor->bounce_selected_midi_clip(
+        nw_audio_sample_rate(app.audio), &error);
+    apply_edit_flags(app, flags);
+    if (!error.empty()) set_status(app, "Bounce failed: " + error);
+    else set_status(app, "MIDI clip bounced to audio");
+}
+
 void refresh_recent_projects(App &app) {
     app.recents = recent_projects(6);
 }
 
 void republish_after_load(App &app) {
+    close_midi_editor(app);
     nw_audio_reset(app.audio);
     publish_project(app);
     if (app.bridge) app.bridge->clear_fx_cache();
@@ -785,6 +1021,69 @@ ClipHit hit_test_clip(const App &app, float x, float y) {
     return hit;
 }
 
+bool detect_double_click_midi(App &app, float x, float y) {
+    if (app.midi && app.midi->is_open()) return false;
+    const ClipHit hit = hit_test_clip(app, x, y);
+    if (!hit.valid()) return false;
+    const ClipModel *clip = find_clip_model(app, hit.track_id, hit.clip_id);
+    if (!clip || clip->kind != ClipKind::Midi) return false;
+
+    const double now = glfwGetTime();
+    const bool again =
+        app.midi_ui.last_click_track_id == hit.track_id &&
+        app.midi_ui.last_click_clip_id == hit.clip_id &&
+        now - app.midi_ui.last_click_time <= 0.35;
+    app.midi_ui.last_click_time = now;
+    app.midi_ui.last_click_track_id = hit.track_id;
+    app.midi_ui.last_click_clip_id = hit.clip_id;
+    if (!again) return false;
+
+    app.midi_ui.last_click_track_id = kInvalidStableId;
+    app.midi_ui.last_click_clip_id = kInvalidStableId;
+    open_midi_editor(app, hit.track_id, hit.clip_id);
+    return true;
+}
+
+void mouse_button_callback(GLFWwindow *window, int button, int action,
+                           int mods) {
+    (void)mods;
+    App *app = app_from_window(window);
+    if (!app || button != GLFW_MOUSE_BUTTON_RIGHT ||
+        action != GLFW_PRESS) {
+        return;
+    }
+    if (app->midi && app->midi->is_open()) return;
+
+    float x = 0.0f;
+    float y = 0.0f;
+    if (!frame_mouse_position(window, *app, &x, &y)) return;
+    if (!point_in(app->layout.arrange, x, y) ||
+        track_at_y(*app, y, false) < 0) {
+        app->ui.close_popup("midi.context");
+        return;
+    }
+
+    const ClipHit hit = hit_test_clip(*app, x, y);
+    const int track_index = track_at_y(*app, y, false);
+    app->midi_ui.context_track_id = track_index >= 0
+        ? app->arrangement.track_id(track_index) : kInvalidStableId;
+    app->midi_ui.context_clip_id = kInvalidStableId;
+    if (hit.valid()) {
+        ClipModel *clip = find_clip_model(*app, hit.track_id, hit.clip_id);
+        if (clip && clip->kind == ClipKind::Midi) {
+            app->midi_ui.context_track_id = hit.track_id;
+            app->midi_ui.context_clip_id = hit.clip_id;
+            app->editor->select_clip(hit.track_id, hit.clip_id, false);
+            app->static_dirty = true;
+        }
+    }
+    app->midi_ui.context_time = time_at_x(*app, x);
+    app->midi_ui.context_x = x;
+    app->midi_ui.context_y = y;
+    app->ui.close_all_popups();
+    app->ui.open_popup("midi.context", rect(x, y, 190.0f, 84.0f), false);
+}
+
 void seek_to_x(App &app, float x) {
     nw_audio_set_time(app.audio, time_at_x(app, x));
 }
@@ -1017,6 +1316,27 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
     if (!app || !app->audio || !app->editor) return;
     const bool alt = (mods & GLFW_MOD_ALT) != 0;
 
+    /* The MIDI editor owns keys while open. Text editing remains delegated to
+     * the UI so the velocity field still accepts Backspace/arrows/Enter. */
+    if (app->midi && app->midi->is_open() && action == GLFW_PRESS) {
+        const UiKey midi_key = ui_key_from_glfw(key);
+        const int midi_mods = ui_mods_from_glfw(mods);
+        const bool text_focused = midi_velocity_focused(*app);
+        if (midi_key != UiKey::Unknown) {
+            const MidiKeyResult result =
+                app->midi->key(midi_key, midi_mods, text_focused);
+            if (result.consumed) {
+                handle_midi_key_result(*app, result);
+                return;
+            }
+            if (text_focused &&
+                app->ui.key_event(midi_key, midi_mods, true)) {
+                return;
+            }
+        }
+        return;
+    }
+
     if (key == GLFW_KEY_ESCAPE) {
         if (app->ui.any_popup_open()) {
             app->ui.close_top_popup();
@@ -1094,6 +1414,46 @@ Rect fx_rack_rect(const App &app) {
                 width, height);
 }
 
+Rect fx_plugins_rect(const App &app) {
+    const Rect rack = fx_rack_rect(app);
+    const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
+                           rack.w - 12.0f, rack.h - 12.0f);
+    const float plugins_h = rack.h * 0.24f;
+    const float plugins_y = body.y + body.h - 4.0f - plugins_h;
+    return rect(body.x + 4.0f, plugins_y, body.w - 8.0f, plugins_h);
+}
+
+struct FxPluginGrid {
+    int max_rows = 1;
+    int cols = 1;
+    int rows = 0;
+    int max_scroll = 0;
+    int scroll = 0;
+};
+
+FxPluginGrid fx_plugin_grid(const App &app) {
+    constexpr int kItemWidth = 340;
+    constexpr int kItemHeight = 26;
+    constexpr int kMaxColumns = 3;
+
+    const Rect outer = fx_plugins_rect(app);
+    const float inner_w = std::max(1.0f, outer.w - 8.0f);
+    const float inner_h = std::max(1.0f, outer.h - 8.0f);
+
+    FxPluginGrid grid;
+    grid.max_rows = std::max(1, static_cast<int>(inner_h) / kItemHeight);
+    const int max_cols = std::max(1, static_cast<int>(inner_w) / kItemWidth);
+    const int count = static_cast<int>(app.plugins.size());
+    const int needed_cols = count > 0
+        ? (count + grid.max_rows - 1) / grid.max_rows : 1;
+    grid.cols = std::min({needed_cols, kMaxColumns, max_cols});
+    grid.cols = std::max(1, grid.cols);
+    grid.rows = count > 0 ? (count + grid.cols - 1) / grid.cols : 0;
+    grid.max_scroll = std::max(0, grid.rows - grid.max_rows);
+    grid.scroll = std::max(0, std::min(app.fx.plugin_scroll, grid.max_scroll));
+    return grid;
+}
+
 void declare_ui(App &app) {
     UI &ui = app.ui;
     Arrangement &arr = app.arrangement;
@@ -1150,6 +1510,7 @@ void declare_ui(App &app) {
                           app.fx.open = true;
                           app.fx.master = false;
                           app.fx.track = track_id;
+                          app.fx.plugin_scroll = 0;
                           app.ui.close_all_popups();
                           app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
                       });
@@ -1282,6 +1643,7 @@ void declare_ui(App &app) {
                       app.fx.open = true;
                       app.fx.master = true;
                       app.fx.track = kInvalidStableId;
+                      app.fx.plugin_scroll = 0;
                       app.ui.close_all_popups();
                       app.ui.open_popup("fx.rack", fx_rack_rect(app), true);
                   });
@@ -1399,6 +1761,15 @@ void declare_ui(App &app) {
     if (ui.popup_open("app.menu")) {
         const Rect menu = rect(10.0f, toolbar.h, 190.0f, 148.0f);
         ui.begin_popup("app.menu", menu);
+        ui.custom("app.menu.bg", menu, [](Renderer &renderer, const Rect &r) {
+            renderer.rectf(r, kThemeBgLight);
+            renderer.rectf(rect(r.x, r.y, r.w, 1.0f), kThemeBgBorder);
+            renderer.rectf(rect(r.x, r.y + r.h - 1.0f, r.w, 1.0f),
+                           kThemeBgBorder);
+            renderer.rectf(rect(r.x, r.y, 1.0f, r.h), kThemeBgBorder);
+            renderer.rectf(rect(r.x + r.w - 1.0f, r.y, 1.0f, r.h),
+                           kThemeBgBorder);
+        });
         const char *labels[] = {"Save Project", "Save Project As...",
                                 "Open Project", "Export Mixdown", "Exit"};
         for (int i = 0; i < 5; ++i) {
@@ -1792,24 +2163,67 @@ void declare_ui(App &app) {
                 }
             }
 
-            std::vector<std::string> plugin_names;
-            plugin_names.reserve(app.plugins.size());
-            for (const FxPluginDesc &plugin : app.plugins) {
-                plugin_names.push_back(plugin.name + " - " + plugin.author);
-            }
-            if (plugin_names.empty()) plugin_names.push_back("No LV2 plugins found.");
-            ui.list("fx.plugins", plugin_names, -1,
-                    rect(plugins_rect.x + 4.0f, plugins_rect.y + 4.0f,
-                         plugins_rect.w - 8.0f, plugins_rect.h - 8.0f),
-                    [&app](Widget &widget) {
-                        if (widget.selected_item < 0 ||
-                            static_cast<std::size_t>(widget.selected_item) >=
-                                app.plugins.size()) {
-                            return;
+            const Rect plugins_inner = rect(plugins_rect.x + 4.0f,
+                                             plugins_rect.y + 4.0f,
+                                             plugins_rect.w - 8.0f,
+                                             plugins_rect.h - 8.0f);
+            const FxPluginGrid plugin_grid = fx_plugin_grid(app);
+            app.fx.plugin_scroll = plugin_grid.scroll;
+
+            if (app.plugins.empty()) {
+                ui.button("fx.plugins.empty", "No LV2 plugins found.",
+                          rect(plugins_inner.x + 4.0f, plugins_inner.y + 4.0f,
+                               plugins_inner.w - 8.0f, 24.0f));
+                if (Widget *widget = ui.find("fx.plugins.empty")) {
+                    widget->enabled = false;
+                }
+            } else {
+                for (int row = 0; row < plugin_grid.max_rows; ++row) {
+                    for (int col = 0; col < plugin_grid.cols; ++col) {
+                        const int index = col * plugin_grid.rows +
+                                          plugin_grid.scroll + row;
+                        if (index < 0 ||
+                            static_cast<std::size_t>(index) >= app.plugins.size()) {
+                            continue;
                         }
-                        add_fx(app, app.plugins[
-                            static_cast<std::size_t>(widget.selected_item)].uri);
-                    });
+                        const FxPluginDesc &plugin =
+                            app.plugins[static_cast<std::size_t>(index)];
+                        std::string label = plugin.name;
+                        if (!plugin.author.empty() &&
+                            label.size() + plugin.author.size() + 3 <= 48) {
+                            label += " - " + plugin.author;
+                        }
+                        const std::string id = "fx.plugin." +
+                                               std::to_string(index);
+                        ui.button(id.c_str(), label.c_str(),
+                                  rect(plugins_inner.x +
+                                           static_cast<float>(col) * 340.0f,
+                                       plugins_inner.y +
+                                           static_cast<float>(row) * 26.0f,
+                                       340.0f, 24.0f),
+                                  [&app, index](Widget &) {
+                                      add_fx(app,
+                                             app.plugins[
+                                                 static_cast<std::size_t>(index)].uri);
+                                  });
+                    }
+                }
+
+                if (plugin_grid.max_scroll > 0) {
+                    ui.scrollbar("fx.plugins.scroll",
+                                 rect(plugins_inner.x + plugins_inner.w - 8.0f,
+                                      plugins_inner.y, 8.0f, plugins_inner.h),
+                                 static_cast<float>(plugin_grid.scroll), 0.0f,
+                                 static_cast<float>(plugin_grid.max_scroll),
+                                 true,
+                                 [&app](Widget &widget) {
+                                     app.fx.plugin_scroll = static_cast<int>(
+                                         std::lround(widget.value));
+                                 },
+                                 static_cast<float>(plugin_grid.max_rows) /
+                                     static_cast<float>(plugin_grid.rows));
+                }
+            }
         }
         ui.end_popup();
     }
@@ -1869,16 +2283,108 @@ void declare_ui(App &app) {
                   app.editor->snap().enabled = widget.value_bool;
               });
 
-    const float zoom_x = toggle_x + 2.0f * (toggle_w + 6.0f) + 6.0f;
-    const float zoom_w = master.x + master.w - zoom_x - 220.0f;
-    if (zoom_w > 60.0f) {
-        ui.slider("zoom", "ZOOM",
-                  rect(zoom_x, master.y + 10.0f, zoom_w, master.h - 20.0f),
-                  20.0f, 320.0f, arr.pixels_per_beat(),
-                  [&app](Widget &widget) {
-                      app.arrangement.set_pixels_per_beat(widget.value);
-                      app.static_dirty = true;
+    if (ui.popup_open("midi.context") &&
+        (!app.midi || !app.midi->is_open())) {
+        const float popup_w = 190.0f;
+        const float popup_h = 84.0f;
+        const Rect popup = rect(
+            clampf(app.midi_ui.context_x, 0.0f,
+                   static_cast<float>(app.fb_width) - popup_w),
+            clampf(app.midi_ui.context_y, 0.0f,
+                   static_cast<float>(app.fb_height) - popup_h),
+            popup_w, popup_h);
+        ui.begin_popup("midi.context", popup);
+        ui.button("midi.context.add", "Add MIDI Clip",
+                  rect(popup.x + 4.0f, popup.y + 4.0f,
+                       popup.w - 8.0f, 32.0f),
+                  [&app](Widget &) { add_midi_clip_at_context(app); });
+        ui.button("midi.context.bounce", "Bounce Clip",
+                  rect(popup.x + 4.0f, popup.y + 42.0f,
+                       popup.w - 8.0f, 32.0f),
+                  [&app](Widget &) { bounce_midi_context_clip(app); });
+        const ClipModel *context_clip =
+            find_clip_model(app, app.midi_ui.context_track_id,
+                            app.midi_ui.context_clip_id);
+        if (Widget *widget = ui.find("midi.context.bounce")) {
+            widget->enabled = context_clip &&
+                              context_clip->kind == ClipKind::Midi;
+        }
+        ui.end_popup();
+    }
+
+    if (app.midi && app.midi->is_open() &&
+        ui.popup_open("midi.editor")) {
+        MidiEditor &midi_editor = *app.midi;
+        const Rect screen = rect(0.0f, 0.0f,
+                                 static_cast<float>(app.fb_width),
+                                 static_cast<float>(app.fb_height));
+        ui.begin_popup("midi.editor", screen, true);
+        ui.custom("midi.canvas", screen, [&app](Renderer &renderer,
+                                               const Rect &bounds) {
+            if (app.midi) draw_midi_editor(renderer, *app.midi, bounds);
+        });
+
+        const MidiToolbarRects toolbar =
+            midi_toolbar_layout(midi_editor.window_rect());
+        ui.icon_button("midi.select", IconId::Select, toolbar.select,
+                       [&app](Widget &) {
+                           if (app.midi) app.midi->set_tool(MidiTool::Select);
+                       });
+        ui.icon_button("midi.pencil", IconId::Pencil, toolbar.pencil,
+                       [&app](Widget &) {
+                           if (app.midi) app.midi->set_tool(MidiTool::Pencil);
+                       });
+        ui.icon_button("midi.snap", IconId::Snap, toolbar.snap,
+                       [&app](Widget &) {
+                           if (app.midi) app.midi->toggle_snap();
+                       });
+        ui.icon_button("midi.play", IconId::Play, toolbar.play,
+                       [&app](Widget &) {
+                           if (app.midi && !app.midi->preview_on()) {
+                               start_midi_preview(app);
+                           }
+                       });
+        ui.icon_button("midi.stop", IconId::Stop, toolbar.stop,
+                       [&app](Widget &) { stop_midi_preview(app); });
+        ui.text_field("midi.velocity", app.midi_ui.velocity_buffer.c_str(),
+                      toolbar.velocity, [&app](Widget &widget) {
+                          app.midi_ui.velocity_buffer = widget.text;
+                          if (widget.activation == 1) {
+                              commit_midi_velocity(app);
+                          }
+                      });
+        const bool grid_16 = midi_editor.grid_div() == 4;
+        ui.button("midi.grid", grid_16 ? "Grid 1/16" : "Grid 1/8",
+                  toolbar.grid, [&app](Widget &) {
+                      if (app.midi) app.midi->toggle_grid();
                   });
+        ui.button("midi.close", "CLOSE", toolbar.close,
+                  [&app](Widget &) { close_midi_editor(app); });
+
+        if (Widget *widget = ui.find("midi.select")) {
+            widget->value_bool = midi_editor.tool() == MidiTool::Select;
+            widget->active_color = kThemeAccentBlue;
+            widget->icon_size = 14;
+        }
+        if (Widget *widget = ui.find("midi.pencil")) {
+            widget->value_bool = midi_editor.tool() == MidiTool::Pencil;
+            widget->active_color = kThemeAccentBlue;
+            widget->icon_size = 14;
+        }
+        if (Widget *widget = ui.find("midi.snap")) {
+            widget->value_bool = midi_editor.snap();
+            widget->active_color = kThemeAccentBlue;
+            widget->icon_size = 14;
+        }
+        if (Widget *widget = ui.find("midi.play")) {
+            widget->enabled = !midi_editor.preview_on();
+            widget->icon_size = 14;
+        }
+        if (Widget *widget = ui.find("midi.stop")) {
+            widget->enabled = midi_editor.preview_on();
+            widget->icon_size = 14;
+        }
+        ui.end_popup();
     }
 }
 
@@ -1984,23 +2490,33 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
 void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     App *app = app_from_window(window);
     if (!app) return;
+
+    float fx = 0.0f;
+    float fy = 0.0f;
+    frame_mouse_position(window, *app, &fx, &fy);
+
+    /* The FX plugin grid is the one place that keeps standard wheel direction:
+     * up moves toward the first row, down moves toward later rows. */
+    if (app->ui.popup_open("fx.rack") &&
+        point_in(fx_plugins_rect(*app), fx, fy)) {
+        const FxPluginGrid grid = fx_plugin_grid(*app);
+        const int delta = yoffset > 0.0 ? -1 : (yoffset < 0.0 ? 1 : 0);
+        app->fx.plugin_scroll = std::max(0, std::min(
+            grid.scroll + delta, grid.max_scroll));
+        return;
+    }
+
+    if (app->midi && app->midi->is_open()) {
+        const bool shift =
+            glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+            glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+        app->midi->wheel(yoffset, shift);
+        return;
+    }
+
     if (app->ui.wheel(xoffset, yoffset)) return;
     if (!app->editor || app->ui.any_popup_open()) return;
 
-    int window_width = 0;
-    int window_height = 0;
-    glfwGetWindowSize(window, &window_width, &window_height);
-    double mouse_x = 0.0;
-    double mouse_y = 0.0;
-    glfwGetCursorPos(window, &mouse_x, &mouse_y);
-    const float sx = window_width > 0
-        ? static_cast<float>(app->fb_width) / static_cast<float>(window_width)
-        : 1.0f;
-    const float sy = window_height > 0
-        ? static_cast<float>(app->fb_height) / static_cast<float>(window_height)
-        : 1.0f;
-    const float fx = static_cast<float>(mouse_x) * sx;
-    const float fy = static_cast<float>(mouse_y) * sy;
     const Rect &a = app->layout.arrange;
     const bool over_time_surface =
         point_in(a, fx, fy) || point_in(app->layout.ruler, fx, fy) ||
@@ -2089,6 +2605,7 @@ int main(int argc, char **argv) {
     }
 
     app.editor = std::make_unique<Editor>(&app.project);
+    app.midi = std::make_unique<MidiEditor>(&app.project);
     app.bridge = std::make_unique<AudioBridge>(app.audio);
     std::string publish_error;
     if (!app.bridge->publish(app.project, &publish_error)) {
@@ -2105,6 +2622,7 @@ int main(int argc, char **argv) {
     glfwSetWindowUserPointer(window, &app);
     glfwSetKeyCallback(window, key_callback);
     glfwSetCharCallback(window, char_callback);
+    glfwSetMouseButtonCallback(window, mouse_button_callback);
     glfwSetScrollCallback(window, scroll_callback);
 
     std::string asset_error;
@@ -2155,6 +2673,11 @@ int main(int argc, char **argv) {
         nw_audio_update(app.audio, dt);
         if (app.bridge) app.bridge->reclaim();
 
+        if (app.midi && app.midi->is_open()) {
+            app.midi->layout(app.fb_width, app.fb_height);
+            app.midi->ease_scroll();
+        }
+
         int window_width = 0;
         int window_height = 0;
         glfwGetWindowSize(window, &window_width, &window_height);
@@ -2176,9 +2699,49 @@ int main(int argc, char **argv) {
         const bool clicked = mouse_down && !app.prev_mouse_down;
         const bool released = !mouse_down && app.prev_mouse_down;
 
+        const bool was_velocity_focused = midi_velocity_focused(app);
+
+        if (!app.ui.any_popup_open() && clicked &&
+            point_in(app.layout.arrange, frame_x, frame_y)) {
+            detect_double_click_midi(app, frame_x, frame_y);
+        }
+
+        if (app.midi && app.midi->is_open()) {
+            if (app.midi_ui.input_blocked_until_release) {
+                if (released) app.midi_ui.input_blocked_until_release = false;
+            } else {
+                const bool over_toolbar =
+                    midi_toolbar_hit(app, frame_x, frame_y);
+                MidiInputResult input;
+                if (released) {
+                    input = app.midi->mouse_up(frame_x, frame_y);
+                } else if (clicked) {
+                    if (!over_toolbar) {
+                        input = app.midi->mouse_down(frame_x, frame_y);
+                    }
+                } else if (!over_toolbar) {
+                    input = app.midi->mouse_move(frame_x, frame_y);
+                }
+                handle_midi_input_result(app, input);
+            }
+        }
+
         app.ui.begin(frame_x, frame_y, mouse_down, clicked, released);
         declare_ui(app);
         app.ui.end();
+
+        if (app.midi && app.midi->is_open()) {
+            if (was_velocity_focused && !midi_velocity_focused(app)) {
+                commit_midi_velocity(app);
+            }
+            app.midi_ui.velocity_focused = midi_velocity_focused(app);
+            if (app.midi->preview_on() && now >= app.midi_ui.preview_seek_until) {
+                app.midi->set_playhead_tick(
+                    nw_audio_preview_tick(app.audio));
+            }
+        } else {
+            app.midi_ui.velocity_focused = false;
+        }
 
         if (!app.ui.any_popup_open()) {
             handle_arrange_gestures(app, window, frame_x, frame_y,
@@ -2220,6 +2783,7 @@ int main(int argc, char **argv) {
         app.prev_mouse_down = mouse_down;
     }
 
+    if (app.midi && app.midi->is_open()) stop_midi_preview(app);
     if (app.bridge) app.bridge->unpublish();
     nw_audio_destroy(app.audio);
     app.bridge.reset();

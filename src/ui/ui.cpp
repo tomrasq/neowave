@@ -155,6 +155,7 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
             widget->selected_item = spec.selected_item;
         }
         if (spec.on_change) widget->on_change = spec.on_change;
+        if (spec.on_draw) widget->on_draw = spec.on_draw;
     }
     widget->seen = true;
     widget->order = ++order_counter_;
@@ -171,6 +172,18 @@ Widget &UI::button(const char *id, const char *label, Rect r,
     spec.layer = current_layer_;
     spec.popup_id = current_popup_;
     spec.on_change = std::move(on_change);
+    return add_or_update(spec, false);
+}
+
+Widget &UI::custom(const char *id, Rect r,
+                   std::function<void(Renderer &, const Rect &)> on_draw) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::Custom;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.on_draw = std::move(on_draw);
     return add_or_update(spec, false);
 }
 
@@ -637,6 +650,7 @@ int UI::hit_test(float x, float y) const {
     int best = -1;
     for (std::size_t i = 0; i < widgets_.size(); ++i) {
         const Widget &widget = widgets_[i];
+        if (widget.kind == WidgetKind::Custom) continue;
         if (!widget_hittable(widget)) continue;
         if (!contains(widget.rect, x, y)) continue;
         if (best < 0) {
@@ -728,6 +742,7 @@ void UI::activate(Widget &widget) {
     case WidgetKind::Slider:
     case WidgetKind::TextField:
     case WidgetKind::ScrollBar:
+    case WidgetKind::Custom:
         break;
     }
 
@@ -794,6 +809,7 @@ void UI::process_events() {
         case WidgetKind::Toggle:
         case WidgetKind::Radio:
         case WidgetKind::Menu:
+        case WidgetKind::Custom:
             break;
         }
     } else if (mouse_down_ && captured_ >= 0 &&
@@ -852,6 +868,10 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         widget.focused ? kThemeAccentBlue : kThemeShadow;
 
     switch (widget.kind) {
+    case WidgetKind::Custom:
+        if (widget.on_draw) widget.on_draw(renderer, r);
+        break;
+
     case WidgetKind::Button:
     case WidgetKind::Menu: {
         Color bg = kThemeButton;

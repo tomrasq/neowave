@@ -103,6 +103,7 @@ void load_clips(const JsonValue &array, ProjectModel *project, TrackModel *track
                     note.pitch = note_value.get_int("pitch", 0);
                     note.velocity = note_value.get_int("velocity", 100);
                     if (note.velocity <= 0) note.velocity = 100;
+                    note.id = project->allocate_id();
                     clip.notes.push_back(note);
                 }
             }

@@ -22,6 +22,7 @@ enum class WidgetKind {
     List,
     Menu,
     ScrollBar,
+    Custom,
 };
 
 enum class UiLayer {
@@ -132,6 +133,8 @@ struct Widget {
     int list_scroll = 0;
 
     std::function<void(Widget &)> on_change;
+    /* Custom widgets opt out of hit testing and paint through this callback. */
+    std::function<void(Renderer &, const Rect &)> on_draw;
 };
 
 class UI {
@@ -145,6 +148,8 @@ public:
 
     Widget &button(const char *id, const char *label, Rect r,
                    std::function<void(Widget &)> on_change = {});
+    Widget &custom(const char *id, Rect r,
+                   std::function<void(Renderer &, const Rect &)> on_draw);
     Widget &icon_button(const char *id, IconId icon, Rect r,
                         std::function<void(Widget &)> on_change = {});
     Widget &toggle(const char *id, const char *label, Rect r, bool initial,
