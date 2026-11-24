@@ -22,6 +22,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
 
 namespace {
 
@@ -53,16 +57,12 @@ LV2_URID_Map urid_map = {nullptr, [](LV2_URID_Map_Handle, const char *uri) {
                          }};
 
 LV2_Worker_Status schedule_work(LV2_Worker_Schedule_Handle, uint32_t,
-                                const void *) {
-    return LV2_WORKER_SUCCESS;
-}
-LV2_Worker_Schedule worker_schedule = {nullptr, schedule_work};
+                                const void *);
+LV2_Worker_Status host_worker_respond(LV2_Worker_Respond_Handle, uint32_t,
+                                      const void *);
 
 LV2_Feature urid_feature = {LV2_URID__map, &urid_map};
-LV2_Feature worker_feature = {LV2_WORKER__schedule, &worker_schedule};
 LV2_Feature state_feature = {LV2_STATE__loadDefaultState, nullptr};
-const LV2_Feature *host_features[] = {&urid_feature, &worker_feature,
-                                      &state_feature, nullptr};
 
 LilvWorld *world = nullptr;
 const LilvPlugins *plugins = nullptr;
@@ -333,6 +333,15 @@ struct NwFxRuntime {
         uint32_t property_urid = 0;
         bool is_midi_target = false;
         std::string atom_path;
+        /* LV2 worker support: cached worker interface and per-plugin schedule
+         * handle so the host can run non-RT worker jobs (e.g. IR loading for
+         * convolver plugins) without modifying the plugin. */
+        const LV2_Worker_Interface *worker_iface = nullptr;
+        LV2_Worker_Schedule worker_schedule = {nullptr, schedule_work};
+        NwFxRuntime *runtime_owner = nullptr;
+        /* Set once the patch:Set path atom has been sent; reset when the path
+         * changes (a new runtime/plugin is created). */
+        bool path_sent = false;
         int audio_in[2] = {-1, -1};
         int audio_out[2] = {-1, -1};
         std::vector<uint32_t> control_ports;
@@ -359,8 +368,12 @@ struct NwFxRuntime {
             atom_in_port = other.atom_in_port;
             atom_out_port = other.atom_out_port;
             property_urid = other.property_urid;
+            worker_iface = other.worker_iface;
+            worker_schedule = {this, schedule_work};
+            runtime_owner = other.runtime_owner;
             is_midi_target = other.is_midi_target;
             atom_path = std::move(other.atom_path);
+            path_sent = other.path_sent;
             audio_in[0] = other.audio_in[0];
             audio_in[1] = other.audio_in[1];
             audio_out[0] = other.audio_out[0];
@@ -370,13 +383,85 @@ struct NwFxRuntime {
             std::memcpy(atom_in, other.atom_in, sizeof(atom_in));
             std::memcpy(atom_out, other.atom_out, sizeof(atom_out));
             other.instance = nullptr;
+            other.worker_iface = nullptr;
+            other.worker_schedule = {nullptr, schedule_work};
+            other.runtime_owner = nullptr;
+            other.path_sent = false;
             return *this;
         }
         Plugin(const Plugin &) = delete;
         Plugin &operator=(const Plugin &) = delete;
     };
 
+    /* Host-side LV2 worker. Runs plugin worker jobs (e.g. IR loading) on a
+     * background thread so run() never blocks on file I/O. */
+    struct WorkItem {
+        LV2_Handle instance = nullptr;
+        const LV2_Worker_Interface *iface = nullptr;
+        uint32_t size = 0;
+        std::vector<uint8_t> data;
+    };
+
+    struct Worker {
+        std::thread thread;
+        std::mutex mutex;
+        std::condition_variable cond;
+        std::queue<WorkItem> queue;
+        bool running = true;
+
+        Worker() : thread([this] { run(); }) {}
+        ~Worker() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                running = false;
+            }
+            cond.notify_all();
+            if (thread.joinable()) thread.join();
+        }
+
+        void schedule(LV2_Handle instance, const LV2_Worker_Interface *iface,
+                      uint32_t size, const void *data) {
+            WorkItem item;
+            item.instance = instance;
+            item.iface = iface;
+            item.size = size;
+            if (data && size > 0) {
+                item.data.assign(static_cast<const uint8_t *>(data),
+                                 static_cast<const uint8_t *>(data) + size);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                queue.push(std::move(item));
+            }
+            cond.notify_one();
+        }
+
+        void run() {
+            while (true) {
+                WorkItem item;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cond.wait(lock, [this] {
+                        return !running || !queue.empty();
+                    });
+                    if (!running && queue.empty()) return;
+                    item = std::move(queue.front());
+                    queue.pop();
+                }
+                if (item.iface && item.iface->work) {
+                    item.iface->work(item.instance, host_worker_respond, nullptr,
+                                     item.size,
+                                     item.data.empty() ? nullptr
+                                                       : item.data.data());
+                }
+            }
+        }
+    };
+
     std::vector<Plugin> plugins;
+    /* Declared after plugins so the worker thread is joined before plugin
+     * instances (and their LV2 handles) are freed. */
+    Worker worker;
     /* Braces here would select the initializer_list overload and produce a
      * two-element vector, not kMaxFrames zeroes. */
     std::vector<float> in_l = std::vector<float>(kMaxFrames, 0.0f);
@@ -455,6 +540,26 @@ struct NwFxRuntime {
     }
 };
 
+namespace {
+
+LV2_Worker_Status schedule_work(LV2_Worker_Schedule_Handle handle, uint32_t size,
+                                const void *data) {
+    NwFxRuntime::Plugin *plugin = static_cast<NwFxRuntime::Plugin *>(handle);
+    if (!plugin || !plugin->runtime_owner || !plugin->worker_iface) {
+        return LV2_WORKER_ERR_UNKNOWN;
+    }
+    plugin->runtime_owner->worker.schedule(lilv_instance_get_handle(plugin->instance),
+                                           plugin->worker_iface, size, data);
+    return LV2_WORKER_SUCCESS;
+}
+
+LV2_Worker_Status host_worker_respond(LV2_Worker_Respond_Handle, uint32_t,
+                                      const void *) {
+    return LV2_WORKER_SUCCESS;
+}
+
+} // namespace
+
 extern "C" NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
                                              uint32_t sample_rate) {
     if (!spec || !ensure_host() || !plugins || sample_rate == 0) return nullptr;
@@ -485,13 +590,20 @@ extern "C" NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
         item.atom_path = entry.atom_path ? entry.atom_path : "";
         const std::string property = writable_property_uri(plugin);
         if (!property.empty()) item.property_urid = map_uri(property.c_str());
+        item.worker_schedule.handle = &item;
+        LV2_Feature worker_feature = {LV2_WORKER__schedule, &item.worker_schedule};
+        const LV2_Feature *plugin_features[] = {&urid_feature, &worker_feature,
+                                                &state_feature, nullptr};
         item.instance =
             lilv_plugin_instantiate(plugin, static_cast<double>(sample_rate),
-                                    host_features);
+                                    plugin_features);
         if (!item.instance) {
             runtime->plugins.pop_back();
             continue;
         }
+        item.worker_iface = (const LV2_Worker_Interface *)
+            lilv_instance_get_extension_data(item.instance, LV2_WORKER__interface);
+        item.runtime_owner = runtime.get();
 
         std::vector<std::pair<uint32_t, float>> controls;
         const uint32_t port_count = lilv_plugin_get_num_ports(plugin);
@@ -635,6 +747,12 @@ extern "C" void nw_fx_runtime_process(NwFxRuntime *runtime, float *left,
         if (plugin.atom_in_port != kNoPort) {
             if (plugin.is_midi_target) {
                 runtime->write_atom(plugin, events, event_count);
+            } else if (!plugin.path_sent && plugin.property_urid != 0 &&
+                       !plugin.atom_path.empty()) {
+                /* Send the patch:Set Path atom (e.g. convolver IR file) to any
+                 * atom plugin with a writable property, not just MIDI targets. */
+                runtime->write_atom(plugin, nullptr, 0);
+                plugin.path_sent = true;
             } else {
                 runtime->clear_atom_in(plugin);
             }
