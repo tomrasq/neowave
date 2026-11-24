@@ -555,7 +555,9 @@ bool UI::wheel(float xoffset, float yoffset) {
             std::max(1, static_cast<int>(widget.rect.h / kListRowHeight));
         const int max_scroll =
             std::max(0, static_cast<int>(widget.items.size()) - visible_rows);
-        const int delta = yoffset > 0.0f ? 1 : -1;
+        /* Natural scrolling: wheel-up (positive offset) moves toward earlier
+         * rows, matching the arrangement and MIDI editor. */
+        const int delta = yoffset > 0.0f ? -1 : 1;
         const int next = std::max(0, std::min(max_scroll, widget.list_scroll + delta));
         if (next == widget.list_scroll) return true;
         widget.list_scroll = next;

@@ -27,7 +27,16 @@ struct Layout {
     Rect file_browser{};
 };
 
+struct TrackControlLayout {
+    Rect pan{};
+    Rect vol{};
+    bool show_pan = false;
+    bool show_vol = false;
+};
+
 Layout compute_layout(int width, int height);
+TrackControlLayout track_control_layout(const Rect &headers, float row_y,
+                                        float track_height, bool collapsed);
 Rect clamp_rect(const Rect &r, const Rect &bounds);
 
 } // namespace nw

@@ -62,6 +62,7 @@ constexpr float kTimelineHeight = 40.0f;
 constexpr float kTrackHeight = 148.0f;
 constexpr float kTrackCollapsedHeight = 76.0f;
 constexpr float kTrackSpacing = 4.0f;
+constexpr float kTrackControlSliderHeight = 8.0f;
 constexpr float kMasterStripHeight = 88.0f;
 constexpr float kMasterStripMargin = 4.0f;
 constexpr float kHScrollbarHeight = 14.0f;

@@ -271,11 +271,11 @@ void test_ui_wheel_and_text_activation() {
     declare_phase7_ui(ui, path, &activations);
 
     CHECK_EQ(ui.list_scroll("browser.list"), 0);
-    ui.wheel(0.0f, 1.0f);
+    ui.wheel(0.0f, -1.0f);
     CHECK_EQ(ui.list_scroll("browser.list"), 1);
-    ui.wheel(0.0f, 10.0f);
+    ui.wheel(0.0f, -10.0f);
     CHECK(ui.list_scroll("browser.list") > 1);
-    for (int i = 0; i < 12; ++i) ui.wheel(0.0f, -1.0f);
+    for (int i = 0; i < 12; ++i) ui.wheel(0.0f, 1.0f);
     CHECK_EQ(ui.list_scroll("browser.list"), 0);
 
     ui.focus("browser.path");
