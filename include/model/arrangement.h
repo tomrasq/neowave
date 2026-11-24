@@ -8,6 +8,7 @@
 #include "model/project.h"
 #include "render/renderer.h"
 #include "ui/layout.h"
+#include "ui/smooth_scroll.h"
 
 namespace nw {
 
@@ -42,6 +43,19 @@ struct Clip {
     std::vector<MidiNote> notes;
 };
 
+/* Narrow strips along the clip's subtle border. They are hit-test zones only;
+ * drawing uses a 1px outline rather than a visible handle widget. */
+struct ClipHandleRects {
+    Rect left{};
+    Rect right{};
+    bool valid = false;
+};
+ClipHandleRects clip_handle_rects(const Rect &clip_rect);
+/* Visible portion of a note. Note timing is absolute (ticks from the source
+ * start); clip length/offset only decide which part of the note is drawn. */
+Rect midi_note_rect(const Clip &clip, const MidiNote &note, float clip_x,
+                    float ppb, const Rect &clip_rect);
+
 class Arrangement {
 public:
     Arrangement();
@@ -52,6 +66,9 @@ public:
     const Clip &clip(int index) const;
     std::uint64_t track_id(int index) const;
     std::uint64_t clip_id(int index) const;
+    /* True when another clip on the same track starts exactly at this clip's
+     * end, so drawing can leave a 1px visual gap. */
+    bool clip_has_contiguous_next(int index) const;
 
     void sync_from_project(const ProjectModel &project,
                            const EditorSelection &selection, double tempo);
@@ -63,14 +80,19 @@ public:
     float pixels_per_beat() const { return pixels_per_beat_; }
     void set_pixels_per_beat(float value);
 
-    float scroll_beats() const { return scroll_beats_; }
+    float scroll_beats() const { return hscroll_.value; }
     void set_scroll_beats(float value);
+    /* Wheel input queues a target so the visible scroll eases into place. */
+    void add_scroll_beats_smooth(float delta);
     float visible_beats(int view_width) const;
     float max_scroll_beats(int view_width) const;
-    float vertical_scroll() const { return vertical_scroll_; }
+    float vertical_scroll() const { return vscroll_.value; }
     void set_vertical_scroll(float value, float view_height);
+    void add_vertical_scroll_smooth(float delta, float view_height);
     float max_vertical_scroll(float view_height) const;
     void clamp_scroll(int view_width, float view_height);
+    /* Returns true while either axis is still easing toward its target. */
+    bool update_smooth_scroll(int view_width, float view_height);
 
     bool grid_visible() const { return grid_visible_; }
     void set_grid_visible(bool value) { grid_visible_ = value; }
@@ -106,8 +128,8 @@ private:
     float content_beats_ = 8.0f;
     /* Legacy defaults: 200 px/s at 0.3 zoom and 110 BPM. */
     float pixels_per_beat_ = 32.727272f;
-    float scroll_beats_ = 0.0f;
-    float vertical_scroll_ = 0.0f;
+    SmoothScroll hscroll_;
+    SmoothScroll vscroll_;
     bool loop_enabled_ = false;
     float loop_start_beat_ = 0.0f;
     float loop_end_beat_ = 0.0f;

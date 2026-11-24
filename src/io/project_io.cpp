@@ -8,9 +8,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -30,6 +32,58 @@ std::string expand_home(const std::string &path) {
 bool ends_with(const std::string &value, const std::string &suffix) {
     return value.size() >= suffix.size() &&
            value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+/* Neowave owns a narrow filename namespace inside a project folder: the legacy
+ * per-clip recordings and the current per-source recordings. Anything else in
+ * the folder may be a user file and must be left alone. */
+bool all_digits(const std::string &text) {
+    return !text.empty() &&
+           std::all_of(text.begin(), text.end(), [](unsigned char ch) {
+               return std::isdigit(ch) != 0;
+           });
+}
+
+bool is_generated_recording(const std::string &name) {
+    constexpr std::size_t kPrefixLength = 4; // "rec_"
+    constexpr std::size_t kSuffixLength = 4; // ".wav"
+    if (name.size() <= kPrefixLength + kSuffixLength ||
+        name.compare(0, kPrefixLength, "rec_") != 0 ||
+        !ends_with(name, ".wav")) {
+        return false;
+    }
+    const std::string core =
+        name.substr(kPrefixLength, name.size() - kPrefixLength - kSuffixLength);
+
+    const std::size_t source_sep = core.find("_s");
+    if (source_sep != std::string::npos) {
+        return all_digits(core.substr(0, source_sep)) &&
+               all_digits(core.substr(source_sep + 2));
+    }
+    const std::size_t track_sep = core.find("_t");
+    if (track_sep == std::string::npos) return false;
+    const std::size_t clip_sep = core.find("_c", track_sep + 2);
+    if (clip_sep == std::string::npos) return false;
+    return all_digits(core.substr(0, track_sep)) &&
+           all_digits(core.substr(track_sep + 2, clip_sep - track_sep - 2)) &&
+           all_digits(core.substr(clip_sep + 2));
+}
+
+void remove_orphaned_recordings(
+    const fs::path &folder,
+    const std::unordered_set<std::string> &referenced) {
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; it != end; it.increment(ec)) {
+        if (ec) break;
+        const std::string name = it->path().filename().string();
+        if (referenced.count(name) != 0 || !is_generated_recording(name)) continue;
+        if (!it->is_regular_file(ec)) {
+            ec.clear();
+            continue;
+        }
+        fs::remove(it->path(), ec);
+        ec.clear();
+    }
 }
 
 std::string project_label(const fs::path &folder) {
@@ -70,8 +124,54 @@ void load_fx_chain(const JsonValue &array, ProjectModel *project,
     }
 }
 
+ClipSource load_audio_source(const JsonValue &item, const fs::path &folder) {
+    ClipSource source;
+    source.id = static_cast<StableId>(item.get_number("id", 0.0));
+    source.wav_file = item.get_string("wav_file");
+    source.stereo = item.get_bool("stereo", false);
+    source.audio_sample_rate = item.get_int("sample_rate", DEFAULT_SAMPLE_RATE);
+    source.audio_channels = item.get_int("channels", 1);
+
+    if (source.wav_file.empty()) return source;
+    WavBuffer wav;
+    if (!read_wav_file((folder / source.wav_file).string(), &wav)) return source;
+
+    if (wav.sample_rate > 0) source.audio_sample_rate = wav.sample_rate;
+    if (wav.channels > 0) source.audio_channels = wav.channels;
+    if (source.stereo && wav.channels >= 2) {
+        std::string split_error;
+        if (split_stereo(wav, &source.audio_left, &source.audio_right,
+                         &split_error)) {
+            generate_peaks(source.audio_left, &source.peaks);
+            generate_peaks(source.audio_right, &source.peaks_r);
+        }
+    } else {
+        const std::size_t channels =
+            wav.channels > 0 ? static_cast<std::size_t>(wav.channels) : 1;
+        const std::size_t frames = wav.samples.size() / channels;
+        source.audio_left.assign(wav.samples.begin(),
+                                 wav.samples.begin() +
+                                     static_cast<std::ptrdiff_t>(frames));
+        source.audio_right.clear();
+        generate_peaks(source.audio_left, &source.peaks);
+    }
+    return source;
+}
+
+void load_sources(const JsonValue &array, ProjectModel *project,
+                  const fs::path &folder) {
+    if (!project) return;
+    for (const JsonValue &item : array.items()) {
+        const ClipSource source = load_audio_source(item, folder);
+        if (source.id != kInvalidStableId && project->find_source_by_id(source.id)) {
+            continue;
+        }
+        project->add_clip_source(source);
+    }
+}
+
 void load_clips(const JsonValue &array, ProjectModel *project, TrackModel *track,
-                const fs::path &folder) {
+                const fs::path &folder, bool has_source_table) {
     if (!project || !track) return;
 
     for (const JsonValue &item : array.items()) {
@@ -114,33 +214,26 @@ void load_clips(const JsonValue &array, ProjectModel *project, TrackModel *track
 
         clip.kind = ClipKind::Audio;
         clip.stereo = item.get_bool("stereo", false);
-        clip.wav_file = item.get_string("wav_file");
 
-        if (!clip.wav_file.empty()) {
-            WavBuffer wav;
-            if (read_wav_file((folder / clip.wav_file).string(), &wav)) {
-                clip.audio_sample_rate = wav.sample_rate;
-                clip.audio_channels = wav.channels;
-
-                if (clip.stereo && wav.channels >= 2) {
-                    std::string split_error;
-                    if (split_stereo(wav, &clip.audio_left, &clip.audio_right,
-                                     &split_error)) {
-                        generate_peaks(clip.audio_left, &clip.peaks);
-                        generate_peaks(clip.audio_right, &clip.peaks_r);
-                    }
-                } else {
-                    const std::size_t channels =
-                        wav.channels > 0 ? static_cast<std::size_t>(wav.channels) : 1;
-                    const std::size_t frames = wav.samples.size() / channels;
-                    clip.audio_left.assign(wav.samples.begin(),
-                                           wav.samples.begin() +
-                                               static_cast<std::ptrdiff_t>(frames));
-                    clip.audio_right.clear();
-                    generate_peaks(clip.audio_left, &clip.peaks);
-                }
-            }
+        StableId source_id = kInvalidStableId;
+        if (has_source_table) {
+            source_id = static_cast<StableId>(item.get_number("source_id", 0.0));
         }
+        ClipSource *source = project->find_source_by_id(source_id);
+        if (!source) {
+            /* Legacy project: each clip carried its own WAV reference. Import
+             * it once into the shared pool so old files gain the same reuse. */
+            JsonValue legacy = JsonValue::object();
+            legacy.set("id", JsonValue::number(0.0));
+            legacy.set("wav_file", JsonValue::string(item.get_string("wav_file")));
+            legacy.set("stereo", JsonValue::boolean(clip.stereo));
+            legacy.set("sample_rate",
+                       JsonValue::number(DEFAULT_SAMPLE_RATE));
+            legacy.set("channels", JsonValue::number(1.0));
+            source = project->add_clip_source(load_audio_source(legacy, folder));
+        }
+        clip.source_id = source->id;
+        clip.stereo = source->stereo;
 
         track->clips.push_back(std::move(clip));
     }
@@ -183,7 +276,8 @@ JsonValue notes_to_json(const ClipModel &clip) {
     return result;
 }
 
-JsonValue clip_to_json(const ClipModel &clip, double tempo) {
+JsonValue clip_to_json(const ClipModel &clip, const ProjectModel &project,
+                       double tempo) {
     JsonValue result = JsonValue::object();
     result.set("id", JsonValue::number(clip.legacy_id));
     result.set("start_time", JsonValue::number(clip.start_time));
@@ -199,13 +293,31 @@ JsonValue clip_to_json(const ClipModel &clip, double tempo) {
         return result;
     }
 
+    const ClipSource *source = project.find_source_by_id(clip.source_id);
     result.set("kind", JsonValue::string("audio"));
     result.set("stereo", JsonValue::boolean(clip.stereo));
-    result.set("wav_file", JsonValue::string(clip.wav_file));
+    result.set("source_id", JsonValue::number(
+                                static_cast<double>(clip.source_id)));
+    /* Kept for readers of the previous format: they still find one WAV per
+     * clip, while v3 readers use source_id to share the pool entry. */
+    if (source) {
+        result.set("wav_file", JsonValue::string(source->wav_file));
+    }
     return result;
 }
 
-JsonValue track_to_json(const TrackModel &track, int idx, double tempo) {
+JsonValue source_to_json(const ClipSource &source) {
+    JsonValue result = JsonValue::object();
+    result.set("id", JsonValue::number(static_cast<double>(source.id)));
+    result.set("wav_file", JsonValue::string(source.wav_file));
+    result.set("stereo", JsonValue::boolean(source.stereo));
+    result.set("sample_rate", JsonValue::number(source.audio_sample_rate));
+    result.set("channels", JsonValue::number(source.audio_channels));
+    return result;
+}
+
+JsonValue track_to_json(const TrackModel &track, int idx,
+                        const ProjectModel &project, double tempo) {
     JsonValue result = JsonValue::object();
     result.set("idx", JsonValue::number(idx));
     result.set("name", JsonValue::string(track.name));
@@ -225,7 +337,7 @@ JsonValue track_to_json(const TrackModel &track, int idx, double tempo) {
 
     JsonValue clips = JsonValue::array();
     for (const ClipModel &clip : track.clips) {
-        clips.push_back(clip_to_json(clip, tempo));
+        clips.push_back(clip_to_json(clip, project, tempo));
     }
     result.set("clips", std::move(clips));
     result.set("fx_chain", fx_chain_to_json(track.fx_chain));
@@ -250,10 +362,16 @@ JsonValue project_to_json(const ProjectModel &project) {
              JsonValue::number(project.time_signature_denominator));
     root.set("loop", loop_to_json(project.loop));
 
+    JsonValue sources = JsonValue::array();
+    for (const ClipSource &source : project.clip_sources) {
+        sources.push_back(source_to_json(source));
+    }
+    root.set("sources", std::move(sources));
+
     JsonValue tracks = JsonValue::array();
     for (std::size_t i = 0; i < project.tracks.size(); ++i) {
         tracks.push_back(track_to_json(project.tracks[i], static_cast<int>(i),
-                                       project.tempo));
+                                       project, project.tempo));
     }
     root.set("tracks", std::move(tracks));
 
@@ -279,28 +397,30 @@ std::time_t folder_mtime(const fs::path &folder) {
         seconds.time_since_epoch().count());
 }
 
-bool write_clip_wav(const fs::path &folder, const ClipModel &clip,
-                    const std::string &filename) {
-    if (!clip.has_audio_data()) return true;
+bool write_source_wav(const fs::path &folder, const ClipSource &source,
+                      const std::string &filename) {
+    if (!source.has_audio_data()) return true;
 
     std::vector<float> interleaved;
     int channels = 1;
 
-    if (clip.stereo && !clip.audio_right.empty()) {
-        const std::size_t frames = std::min(clip.audio_left.size(),
-                                            clip.audio_right.size());
+    if (source.stereo && !source.audio_right.empty()) {
+        const std::size_t frames = std::min(source.audio_left.size(),
+                                            source.audio_right.size());
         interleaved.resize(frames * 2);
         for (std::size_t i = 0; i < frames; ++i) {
-            interleaved[i * 2] = clip.audio_left[i];
-            interleaved[i * 2 + 1] = clip.audio_right[i];
+            interleaved[i * 2] = source.audio_left[i];
+            interleaved[i * 2 + 1] = source.audio_right[i];
         }
         channels = 2;
     } else {
-        interleaved = clip.audio_left;
+        interleaved = source.audio_left;
     }
 
     return write_wav_float((folder / filename).string(), interleaved, channels,
-                           DEFAULT_SAMPLE_RATE);
+                           source.audio_sample_rate > 0
+                               ? source.audio_sample_rate
+                               : DEFAULT_SAMPLE_RATE);
 }
 
 } // namespace
@@ -373,6 +493,10 @@ bool load_project(const std::string &name_or_path, ProjectModel *out,
         }
     }
 
+    const JsonValue *sources = root.find("sources");
+    const bool has_source_table = sources && sources->is_array();
+    if (has_source_table) load_sources(*sources, &result, folder);
+
     const JsonValue *tracks = root.find("tracks");
     if (tracks && tracks->is_array()) {
         for (const JsonValue &track_value : tracks->items()) {
@@ -414,7 +538,7 @@ bool load_project(const std::string &name_or_path, ProjectModel *out,
 
             const JsonValue *clips = track_value.find("clips");
             if (clips && clips->is_array()) {
-                load_clips(*clips, &result, track, folder);
+                load_clips(*clips, &result, track, folder, has_source_table);
             }
 
             const JsonValue *fx_chain = track_value.find("fx_chain");
@@ -460,6 +584,21 @@ bool save_project(const ProjectModel &project, const std::string &name_or_path,
     const std::time_t timestamp =
         options.timestamp != 0 ? options.timestamp : std::time(nullptr);
     ProjectModel saved = project;
+    saved.prune_unused_sources();
+
+    /* One WAV per shared source, not one per instance: pasting a clip ten
+     * times writes ten JSON placements but a single audio file. */
+    for (std::size_t s = 0; s < saved.clip_sources.size(); ++s) {
+        ClipSource &source = saved.clip_sources[s];
+        char filename[128];
+        std::snprintf(filename, sizeof(filename), "rec_%ld_s%zu.wav",
+                      static_cast<long>(timestamp), s);
+        source.wav_file = filename;
+        if (options.write_audio && !write_source_wav(folder, source, filename)) {
+            if (error) *error = "could not write source audio: " + std::string(filename);
+            return false;
+        }
+    }
 
     for (std::size_t t = 0; t < saved.tracks.size(); ++t) {
         TrackModel &track = saved.tracks[t];
@@ -470,20 +609,8 @@ bool save_project(const ProjectModel &project, const std::string &name_or_path,
         for (std::size_t c = 0; c < track.clips.size(); ++c) {
             ClipModel &clip = track.clips[c];
             clip.legacy_id = static_cast<int>(c);
-
             if (clip.kind == ClipKind::Midi) {
                 clip.length_ticks = seconds_to_ticks(clip.duration, saved.tempo);
-                continue;
-            }
-
-            char filename[128];
-            std::snprintf(filename, sizeof(filename), "rec_%ld_t%zu_c%zu.wav",
-                          static_cast<long>(timestamp), t, c);
-            clip.wav_file = filename;
-
-            if (options.write_audio && !write_clip_wav(folder, clip, filename)) {
-                if (error) *error = "could not write clip audio: " + std::string(filename);
-                return false;
             }
         }
     }
@@ -503,6 +630,18 @@ bool save_project(const ProjectModel &project, const std::string &name_or_path,
     if (!file) {
         if (error) *error = "failed while writing project file: " + json_path;
         return false;
+    }
+    file.close();
+
+    if (options.write_audio) {
+        /* The old writer left one WAV per clip, and repeated saves stacked up
+         * more files. Once the new source-based project is safely on disk,
+         * drop generated recordings that no source references. */
+        std::unordered_set<std::string> referenced;
+        for (const ClipSource &source : saved.clip_sources) {
+            if (!source.wav_file.empty()) referenced.insert(source.wav_file);
+        }
+        remove_orphaned_recordings(folder, referenced);
     }
     return true;
 }
@@ -610,7 +749,9 @@ bool export_mixdown(const ProjectModel &project,
     for (const TrackModel &track : project.tracks) {
         if (track.muted) continue;
         for (const ClipModel &clip : track.clips) {
-            if (clip.kind != ClipKind::Audio || !clip.has_audio_data()) continue;
+            if (clip.kind != ClipKind::Audio) continue;
+            const ClipSource *audio = project.find_source_by_id(clip.source_id);
+            if (!audio || !audio->has_audio_data()) continue;
             const std::int64_t start = clip.start_samples(rate);
             const std::int64_t offset = seconds_to_samples(clip.offset, rate);
             std::int64_t length = clip.active_length;
@@ -625,15 +766,15 @@ bool export_mixdown(const ProjectModel &project,
                 if (timeline < 0 || timeline >= max_frame) continue;
                 const std::int64_t source = offset + f;
                 if (source < 0 ||
-                    static_cast<std::size_t>(source) >= clip.audio_left.size()) {
+                    static_cast<std::size_t>(source) >= audio->audio_left.size()) {
                     continue;
                 }
                 const std::size_t index = static_cast<std::size_t>(source);
                 const std::size_t out = static_cast<std::size_t>(timeline) * 2U;
-                const float sample_l = clip.audio_left[index];
+                const float sample_l = audio->audio_left[index];
                 const float sample_r =
-                    clip.stereo && index < clip.audio_right.size()
-                        ? clip.audio_right[index] : sample_l;
+                    clip.stereo && index < audio->audio_right.size()
+                        ? audio->audio_right[index] : sample_l;
                 interleaved[out] += sample_l * tl;
                 interleaved[out + 1U] += sample_r * tr;
             }

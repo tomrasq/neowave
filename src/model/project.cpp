@@ -14,6 +14,65 @@ std::int64_t ClipModel::end_samples(int sample_rate) const {
     return start_samples(sample_rate) + active_length;
 }
 
+ClipSource *ProjectModel::add_clip_source(const ClipSource &source) {
+    ClipSource stored = source;
+    if (stored.id == kInvalidStableId) {
+        stored.id = allocate_id();
+    } else if (stored.id >= next_stable_id) {
+        /* Loaded sources keep their file ids, so keep fresh allocations from
+         * colliding with any id already present in the pool. */
+        next_stable_id = stored.id + 1;
+    }
+    clip_sources.push_back(std::move(stored));
+    return &clip_sources.back();
+}
+
+ClipSource *ProjectModel::find_source_by_id(StableId id) {
+    if (id == kInvalidStableId) return nullptr;
+    for (ClipSource &source : clip_sources) {
+        if (source.id == id) return &source;
+    }
+    return nullptr;
+}
+
+const ClipSource *ProjectModel::find_source_by_id(StableId id) const {
+    if (id == kInvalidStableId) return nullptr;
+    for (const ClipSource &source : clip_sources) {
+        if (source.id == id) return &source;
+    }
+    return nullptr;
+}
+
+ClipSource *ProjectModel::source_for(const ClipModel &clip) {
+    return find_source_by_id(clip.source_id);
+}
+
+const ClipSource *ProjectModel::source_for(const ClipModel &clip) const {
+    return find_source_by_id(clip.source_id);
+}
+
+void ProjectModel::prune_unused_sources() {
+    std::vector<bool> used(clip_sources.size(), false);
+    for (const TrackModel &track : tracks) {
+        for (const ClipModel &clip : track.clips) {
+            if (const ClipSource *source = find_source_by_id(clip.source_id)) {
+                for (std::size_t i = 0; i < clip_sources.size(); ++i) {
+                    if (&clip_sources[i] == source) {
+                        used[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    std::vector<ClipSource> kept;
+    kept.reserve(clip_sources.size());
+    for (std::size_t i = 0; i < clip_sources.size(); ++i) {
+        if (used[i]) kept.push_back(std::move(clip_sources[i]));
+    }
+    clip_sources = std::move(kept);
+}
+
 TrackModel *ProjectModel::find_track_by_index(int idx) {
     if (idx < 0 || static_cast<std::size_t>(idx) >= tracks.size()) return nullptr;
     return &tracks[static_cast<std::size_t>(idx)];

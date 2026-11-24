@@ -212,18 +212,24 @@ void draw_waveform(Renderer &renderer, const Clip &clip,
     }
 }
 
-void draw_midi_notes(Renderer &renderer, const Clip &clip, const Rect &r) {
+void draw_midi_notes(Renderer &renderer, const Clip &clip,
+                     const Arrangement &arrangement, float x_start,
+                     const Rect &r) {
     if (clip.notes.empty() || r.h < 16.0f) return;
-    const float total_ticks =
-        std::max(1.0f, clip.length_beats * static_cast<float>(NW_MIDI_PPQ));
+    const float ppb = arrangement.pixels_per_beat();
+    if (ppb <= 0.0f) return;
+
+    /* Notes keep absolute tick positions; the clip edge and source offset only
+     * decide which part of a note is visible. */
     const float row_h = (r.h - 12.0f) / 61.0f;
     for (const MidiNote &note : clip.notes) {
-        int pitch = note.pitch < 36 ? 36 : (note.pitch > 96 ? 96 : note.pitch);
-        const float nx = r.x + static_cast<float>(note.start_tick) / total_ticks * r.w;
-        const float nw = std::max(1.0f, static_cast<float>(note.length_tick) /
-                                            total_ticks * r.w);
+        const Rect note_r = midi_note_rect(clip, note, x_start, ppb, r);
+        if (note_r.w <= 0.0f) continue;
+        const int pitch =
+            note.pitch < 36 ? 36 : (note.pitch > 96 ? 96 : note.pitch);
         const float ny = r.y + 4.0f + static_cast<float>(96 - pitch) * row_h;
-        renderer.rectf(rect(std::floor(nx), std::floor(ny), std::floor(nw),
+        renderer.rectf(rect(std::floor(note_r.x), std::floor(ny),
+                            std::max(1.0f, std::floor(note_r.w)),
                             std::max(1.0f, std::floor(row_h))),
                        kThemeAccent);
     }
@@ -235,22 +241,22 @@ void draw_clip_body(Renderer &renderer, const Clip &clip,
     const Color body = clip.selected ? kThemeClipSelected : kThemeClip;
     renderer.rectf(r, body);
 
-    if (clip.kind == ClipKind::Midi) draw_midi_notes(renderer, clip, r);
-    else draw_waveform(renderer, clip, arrangement, x_start, r);
-
-    if (r.w <= 4.0f) return;
-    const Color handle =
-        clip.selected ? kThemeHandleActive : kThemeClipHandle;
-    const float left = std::floor(r.x);
-    const float right = std::floor(r.x + r.w) - 1.0f;
-    const float bottom = std::floor(r.y + r.h);
-    for (int i = 0; i < 9; ++i) {
-        const float hh = static_cast<float>(9 - i);
-        renderer.rectf(rect(left + static_cast<float>(i), bottom - hh,
-                            1.0f, hh), handle);
-        renderer.rectf(rect(right - static_cast<float>(i), bottom - hh,
-                            1.0f, hh), handle);
+    if (clip.kind == ClipKind::Midi) {
+        draw_midi_notes(renderer, clip, arrangement, x_start, r);
+    } else {
+        draw_waveform(renderer, clip, arrangement, x_start, r);
     }
+
+    /* Live has no visible resize widget: the clip edge is the affordance.
+     * A quiet outline keeps adjacent and selected clips legible. */
+    const Color border = clip.selected ? kThemeClipBorderSelected
+                                       : kThemeClipBorder;
+    const float bottom = r.y + r.h - 1.0f;
+    const float right = r.x + r.w - 1.0f;
+    hline(renderer, r.x, r.y, r.w, border);
+    hline(renderer, r.x, bottom, r.w, border);
+    vline(renderer, r.x, r.y, r.h, border);
+    vline(renderer, right, r.y, r.h, border);
 }
 
 void draw_clips(Renderer &renderer, const Arrangement &arrangement,
@@ -267,7 +273,10 @@ void draw_clips(Renderer &renderer, const Arrangement &arrangement,
         const float x_raw =
             a.x + (clip.start_beat - arrangement.scroll_beats()) * ppb;
         const float x = std::floor(x_raw);
-        const float right = std::floor(x_raw + clip.length_beats * ppb);
+        /* Clips that touch on the timeline keep a 1px sliver of lane between
+         * them so their border edges stay visually distinct. */
+        const float gap = arrangement.clip_has_contiguous_next(i) ? 1.0f : 0.0f;
+        const float right = std::floor(x_raw + clip.length_beats * ppb) - gap;
         const float w = right - x;
         const float y = std::floor(a.y + arrangement.track_top(clip.track) -
                                    scroll_y);
@@ -341,6 +350,43 @@ void draw_master_strip(Renderer &renderer, const Layout &layout) {
 
 } // namespace
 
+Rect midi_note_rect(const Clip &clip, const MidiNote &note, float clip_x,
+                    float ppb, const Rect &clip_rect) {
+    if (ppb <= 0.0f || clip_rect.w <= 0.0f) return rect(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float ticks_per_beat = static_cast<float>(NW_MIDI_PPQ);
+    const float source_x = clip_x - clip.offset_beats * ppb;
+    const float start =
+        source_x + static_cast<float>(note.start_tick) / ticks_per_beat * ppb;
+    const float natural_w =
+        static_cast<float>(note.length_tick) / ticks_per_beat * ppb;
+    const float end = start + std::max(1.0f, natural_w);
+    const float visible_left = std::max(start, clip_rect.x);
+    const float visible_right = std::min(end, clip_rect.x + clip_rect.w);
+    if (visible_right <= visible_left) {
+        return rect(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    return rect(visible_left, clip_rect.y, visible_right - visible_left,
+                clip_rect.h);
+}
+
+ClipHandleRects clip_handle_rects(const Rect &clip_rect) {
+    ClipHandleRects out;
+    if (clip_rect.w <= 4.0f || clip_rect.h <= 0.0f) return out;
+
+    /* Invisible 2px strips hugging the drawn border. They span the full clip
+     * height like Live's edge affordance rather than a separate handle. */
+    constexpr float kEdgeWidth = 2.0f;
+    const float left = std::floor(clip_rect.x);
+    const float right = std::floor(clip_rect.x + clip_rect.w) - 1.0f;
+
+    out.left = rect(left, clip_rect.y, kEdgeWidth, clip_rect.h);
+    out.right = rect(right - kEdgeWidth + 1.0f, clip_rect.y, kEdgeWidth,
+                     clip_rect.h);
+    out.valid = true;
+    return out;
+}
+
 Arrangement::Arrangement() = default;
 
 const Track &Arrangement::track(int index) const {
@@ -363,6 +409,19 @@ std::uint64_t Arrangement::track_id(int index) const {
 std::uint64_t Arrangement::clip_id(int index) const {
     if (index < 0 || index >= clip_count()) return kInvalidStableId;
     return clips_[static_cast<std::size_t>(index)].id;
+}
+
+bool Arrangement::clip_has_contiguous_next(int index) const {
+    if (index < 0 || index >= clip_count()) return false;
+    const Clip &current = clips_[static_cast<std::size_t>(index)];
+    const float end = current.start_beat + current.length_beats;
+    for (int i = 0; i < clip_count(); ++i) {
+        if (i == index) continue;
+        const Clip &other = clips_[static_cast<std::size_t>(i)];
+        if (other.track != current.track) continue;
+        if (std::fabs(other.start_beat - end) <= 1e-4f) return true;
+    }
+    return false;
 }
 
 bool Arrangement::track_collapsed(int index) const {
@@ -433,12 +492,18 @@ void Arrangement::sync_from_project(const ProjectModel &project,
             item.length_beats = static_cast<float>(beat_from_time(clip.duration));
             item.offset_beats = static_cast<float>(beat_from_time(clip.offset));
             item.seed = static_cast<int>(clip.id & 0x7fffffffu);
-            item.sample_rate = clip.audio_sample_rate > 0
-                                   ? clip.audio_sample_rate
+            const ClipSource *audio = project.source_for(clip);
+            item.sample_rate = audio && audio->audio_sample_rate > 0
+                                   ? audio->audio_sample_rate
                                    : DEFAULT_SAMPLE_RATE;
             item.selected = selection.contains(clip.id);
-            item.peaks = clip.peaks;
-            item.peaks_r = clip.peaks_r;
+            if (audio) {
+                item.peaks = audio->peaks;
+                item.peaks_r = audio->peaks_r;
+            } else {
+                item.peaks.clear();
+                item.peaks_r.clear();
+            }
             item.notes = clip.notes;
             clips_.push_back(item);
             max_end_beat = std::max(max_end_beat, item.start_beat + item.length_beats);
@@ -451,9 +516,7 @@ void Arrangement::sync_from_project(const ProjectModel &project,
 
     content_beats_ = std::max(8.0f, std::ceil(max_end_beat + 8.0f));
     total_beats_ = std::max(64.0f, content_beats_);
-    if (scroll_beats_ > total_beats_ - 4.0f) {
-        scroll_beats_ = std::max(0.0f, total_beats_ - 4.0f);
-    }
+    hscroll_.set_bounds(0.0f, total_beats_ - 4.0f);
 }
 
 void Arrangement::set_pixels_per_beat(float value) {
@@ -470,12 +533,23 @@ float Arrangement::max_scroll_beats(int view_width) const {
 }
 
 void Arrangement::set_scroll_beats(float value) {
-    scroll_beats_ = std::max(0.0f, std::min(total_beats() - 4.0f, value));
+    hscroll_.set_bounds(0.0f, total_beats() - 4.0f);
+    hscroll_.set(value);
+}
+
+void Arrangement::add_scroll_beats_smooth(float delta) {
+    hscroll_.set_bounds(0.0f, total_beats() - 4.0f);
+    hscroll_.add(delta);
 }
 
 void Arrangement::set_vertical_scroll(float value, float view_height) {
-    vertical_scroll_ =
-        std::max(0.0f, std::min(max_vertical_scroll(view_height), value));
+    vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
+    vscroll_.set(value);
+}
+
+void Arrangement::add_vertical_scroll_smooth(float delta, float view_height) {
+    vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
+    vscroll_.add(delta);
 }
 
 float Arrangement::max_vertical_scroll(float view_height) const {
@@ -483,8 +557,16 @@ float Arrangement::max_vertical_scroll(float view_height) const {
 }
 
 void Arrangement::clamp_scroll(int view_width, float view_height) {
-    set_scroll_beats(std::min(scroll_beats_, max_scroll_beats(view_width)));
-    set_vertical_scroll(vertical_scroll_, view_height);
+    hscroll_.set_bounds(0.0f, max_scroll_beats(view_width));
+    vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
+}
+
+bool Arrangement::update_smooth_scroll(int view_width, float view_height) {
+    hscroll_.set_bounds(0.0f, max_scroll_beats(view_width));
+    vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
+    hscroll_.update();
+    vscroll_.update();
+    return hscroll_.settling() || vscroll_.settling();
 }
 
 void draw_static_scene(Renderer &renderer, const Arrangement &arrangement,

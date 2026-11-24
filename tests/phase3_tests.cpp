@@ -75,8 +75,15 @@ struct Fixture {
         clip.duration = duration;
         clip.active_length = seconds_to_samples(duration, DEFAULT_SAMPLE_RATE);
         clip.length_ticks = seconds_to_ticks(duration, project.tempo);
-        clip.audio_sample_rate = DEFAULT_SAMPLE_RATE;
-        clip.audio_left.assign(static_cast<std::size_t>(clip.active_length), 0.1f);
+
+        ClipSource source;
+        source.wav_file = "fixture.wav";
+        source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+        source.audio_channels = 1;
+        source.audio_left.assign(static_cast<std::size_t>(clip.active_length),
+                                 0.1f);
+        generate_peaks(source.audio_left, &source.peaks);
+        clip.source_id = project.add_clip_source(source)->id;
         track->clips.push_back(clip);
         return track->clips.back();
     }
@@ -360,6 +367,109 @@ void test_midi_split_partitions_notes() {
           left->notes[1].length_tick == 1920);
 }
 
+void test_click_does_not_snap_offgrid_clip() {
+    Fixture f;
+    ClipModel &clip = f.add_clip(f.track_a, 1.01, 1.0);
+
+    CHECK(f.editor.begin_clip_drag(f.track_a, clip.id, DragMode::Move, 1.01));
+    f.editor.drag_clip_to(1.01);
+    CHECK_NEAR(clip.start_time, 1.01, 1e-9);
+    CHECK(f.editor.end_clip_drag() == kEditNone);
+    CHECK(f.editor.undo_depth() == 0);
+}
+
+void test_select_or_focus_keeps_multiselection() {
+    Fixture f;
+    ClipModel &a = f.add_clip(f.track_a, 1.0, 1.0);
+    ClipModel &b = f.add_clip(f.track_b, 2.0, 1.0);
+
+    CHECK(f.editor.select_clip(f.track_a, a.id, false));
+    CHECK(f.editor.select_clip(f.track_b, b.id, true));
+    CHECK(f.editor.selection().clip_ids.size() == 2);
+
+    /* Clicking an already-selected clip must not collapse the selection. */
+    CHECK(f.editor.select_or_focus_clip(f.track_a, a.id, false));
+    CHECK(f.editor.selection().clip_ids.size() == 2);
+    CHECK(f.editor.selection().primary_clip_id == a.id);
+    CHECK(a.selected);
+    CHECK(b.selected);
+
+    CHECK(f.editor.begin_clip_drag(f.track_a, a.id, DragMode::Move, 1.5));
+    f.editor.drag_clip_to(2.5);
+    CHECK_NEAR(a.start_time, 2.0, 1e-9);
+    CHECK_NEAR(b.start_time, 3.0, 1e-9);
+    f.editor.end_clip_drag();
+}
+
+void test_paste_respects_snap_setting() {
+    Fixture f;
+    ClipModel &clip = f.add_clip(f.track_a, 1.0, 1.0);
+    CHECK(f.editor.select_clip(f.track_a, clip.id, false));
+    f.editor.copy_selected();
+
+    /* 6.1 s at 120 BPM is a 1/16 note off the grid; snap rounds to 6.125 s. */
+    CHECK(f.editor.paste(6.1) != kEditNone);
+    ClipModel *snapped = f.find_clip(f.editor.selection().primary_clip_id);
+    CHECK(snapped != nullptr);
+    if (snapped) CHECK_NEAR(snapped->start_time, 6.125, 1e-9);
+
+    f.editor.snap().enabled = false;
+    CHECK(f.editor.paste(6.1) != kEditNone);
+    ClipModel *exact = f.find_clip(f.editor.selection().primary_clip_id);
+    CHECK(exact != nullptr);
+    if (exact) CHECK_NEAR(exact->start_time, 6.1, 1e-9);
+}
+
+void test_midi_trim_can_stretch_after_shrink() {
+    Fixture f;
+    ClipModel &clip = f.add_clip(f.track_a, 1.0, 2.0, 0.0, ClipKind::Midi);
+
+    MidiNote first;
+    first.start_tick = NW_MIDI_PPQ;
+    first.length_tick = NW_MIDI_PPQ / 2;
+    first.pitch = 60;
+    first.id = f.project.allocate_id();
+    clip.notes.push_back(first);
+    MidiNote second = first;
+    second.start_tick = NW_MIDI_PPQ * 3;
+    second.pitch = 64;
+    second.id = f.project.allocate_id();
+    clip.notes.push_back(second);
+
+    CHECK(f.editor.begin_clip_drag(f.track_a, clip.id,
+                                   DragMode::TrimRight, 3.0));
+    f.editor.drag_clip_to(2.0);
+    CHECK_NEAR(clip.duration, 1.0, 1e-9);
+    f.editor.end_clip_drag();
+
+    /* A shrunken MIDI clip must remain stretchable; its length_ticks follows
+     * duration and must not become a hard source limit. */
+    CHECK(f.editor.begin_clip_drag(f.track_a, clip.id,
+                                   DragMode::TrimRight, 2.0));
+    f.editor.drag_clip_to(4.0);
+    CHECK_NEAR(clip.duration, 3.0, 1e-9);
+    CHECK(clip.length_ticks > seconds_to_ticks(2.5, f.project.tempo));
+    f.editor.end_clip_drag();
+
+    /* Left trimming changes the source window, not the note pattern. */
+    CHECK(f.editor.begin_clip_drag(f.track_a, clip.id,
+                                   DragMode::TrimLeft, 1.0));
+    f.editor.drag_clip_to(1.5);
+    CHECK_NEAR(clip.start_time, 1.5, 1e-9);
+    CHECK_NEAR(clip.offset, 0.5, 1e-9);
+    f.editor.end_clip_drag();
+
+    CHECK(clip.notes.size() == 2);
+    CHECK(clip.notes[0].start_tick == first.start_tick);
+    CHECK(clip.notes[0].length_tick == first.length_tick);
+    CHECK(clip.notes[0].pitch == first.pitch);
+    CHECK(clip.notes[0].id == first.id);
+    CHECK(clip.notes[1].start_tick == second.start_tick);
+    CHECK(clip.notes[1].length_tick == second.length_tick);
+    CHECK(clip.notes[1].pitch == second.pitch);
+    CHECK(clip.notes[1].id == second.id);
+}
+
 } // namespace
 
 int main() {
@@ -372,6 +482,10 @@ int main() {
     test_trim_right_respects_source_length();
     test_nudge_selected_uses_stable_ids();
     test_non_primary_multi_drag_uses_clicked_anchor();
+    test_click_does_not_snap_offgrid_clip();
+    test_select_or_focus_keeps_multiselection();
+    test_paste_respects_snap_setting();
+    test_midi_trim_can_stretch_after_shrink();
     test_grouped_duplicate_shares_one_new_group();
     test_midi_split_partitions_notes();
 

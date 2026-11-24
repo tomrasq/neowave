@@ -91,8 +91,14 @@ ClipModel make_audio_clip(ProjectModel *project, std::size_t frames,
     clip.offset = 0.0;
     clip.duration = static_cast<double>(frames) / DEFAULT_SAMPLE_RATE;
     clip.active_length = static_cast<std::int64_t>(frames);
-    clip.audio_sample_rate = DEFAULT_SAMPLE_RATE;
-    clip.audio_left.assign(frames, value);
+
+    ClipSource source;
+    source.wav_file = "synthetic.wav";
+    source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source.audio_channels = 1;
+    source.audio_left.assign(frames, value);
+    generate_peaks(source.audio_left, &source.peaks);
+    clip.source_id = project->add_clip_source(source)->id;
     return clip;
 }
 
@@ -476,9 +482,13 @@ void test_meter_peak_accumulation() {
     AudioBridge bridge(engine);
     ProjectModel project = basic_project();
     ClipModel clip = make_audio_clip(&project, 600, 0.0f);
-    clip.audio_left.resize(600);
-    for (std::size_t i = 0; i < clip.audio_left.size(); ++i) {
-        clip.audio_left[i] = i < 200 ? 0.2f : (i < 300 ? 0.9f : 0.1f);
+    ClipSource *source = project.find_source_by_id(clip.source_id);
+    CHECK(source != nullptr);
+    if (source) {
+        for (std::size_t i = 0; i < source->audio_left.size(); ++i) {
+            source->audio_left[i] = i < 200 ? 0.2f : (i < 300 ? 0.9f : 0.1f);
+        }
+        generate_peaks(source->audio_left, &source->peaks);
     }
     project.tracks[0].clips.push_back(clip);
     CHECK(bridge.publish(project));

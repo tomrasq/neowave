@@ -28,6 +28,8 @@ enum class FontId {
     Bitmap,
     Tiny,
     Small,
+    /* One step below Small for compact controls such as track headers. */
+    SmallButton,
     Medium,
     Large,
     Mono,

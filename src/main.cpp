@@ -45,6 +45,14 @@ bool has_suffix(const std::string &value, const std::string &suffix) {
            value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+/* Same fixed-rate easing as the legacy smooth scrollers: wheel input moves a
+ * target and the visible offset closes 25% of the gap each frame. */
+float ease_scroll_value(float value, float target) {
+    const float delta = target - value;
+    if (std::fabs(delta) < 0.05f) return target;
+    return value + delta * 0.25f;
+}
+
 enum class ProjectPopupMode {
     None,
     Save,
@@ -110,6 +118,9 @@ struct FxUiState {
     /* Legacy panels scroll their contents in pixels, not widget rows. */
     float param_scroll_px = 0.0f;
     float plugin_scroll_px = 0.0f;
+    /* Wheel targets; the visible offsets above ease toward these values. */
+    float param_scroll_target_px = 0.0f;
+    float plugin_scroll_target_px = 0.0f;
 };
 
 struct RecordingClipRef {
@@ -165,6 +176,9 @@ struct App {
     double clock_base_time = 0.0;
     double clock_base_wall = 0.0;
     double display_time = 0.0;
+    /* Set when the audio clock jumps back to the loop point; the frame loop
+     * uses it to bring the arrangement back into view. */
+    bool loop_wrap_pending = false;
     std::vector<std::pair<float, float>> test_clicks;
     bool recording = false;
     std::vector<RecordingClipRef> recording_clips;
@@ -214,23 +228,28 @@ struct ClipHit {
 
 ClipModel make_tone_clip(ProjectModel *project, double start, double duration,
                          double frequency) {
+    ClipSource source;
+    source.audio_sample_rate = DEFAULT_SAMPLE_RATE;
+    source.audio_channels = 1;
+    source.audio_left.resize(static_cast<std::size_t>(
+        seconds_to_samples(duration, DEFAULT_SAMPLE_RATE)));
+
+    for (std::size_t i = 0; i < source.audio_left.size(); ++i) {
+        const double phase =
+            2.0 * 3.141592653589793 * frequency *
+            static_cast<double>(i) / static_cast<double>(DEFAULT_SAMPLE_RATE);
+        source.audio_left[i] = static_cast<float>(0.16 * std::sin(phase));
+    }
+    generate_peaks(source.audio_left, &source.peaks);
+
     ClipModel clip;
     clip.id = project->allocate_id();
     clip.kind = ClipKind::Audio;
     clip.start_time = start;
     clip.offset = 0.0;
     clip.duration = duration;
-    clip.active_length = seconds_to_samples(duration, DEFAULT_SAMPLE_RATE);
-    clip.audio_sample_rate = DEFAULT_SAMPLE_RATE;
-    clip.audio_channels = 1;
-    clip.audio_left.resize(static_cast<std::size_t>(clip.active_length));
-
-    for (std::size_t i = 0; i < clip.audio_left.size(); ++i) {
-        const double phase =
-            2.0 * 3.141592653589793 * frequency *
-            static_cast<double>(i) / static_cast<double>(DEFAULT_SAMPLE_RATE);
-        clip.audio_left[i] = static_cast<float>(0.16 * std::sin(phase));
-    }
+    clip.active_length = static_cast<std::int64_t>(source.audio_left.size());
+    clip.source_id = project->add_clip_source(source)->id;
     return clip;
 }
 
@@ -358,6 +377,13 @@ double display_time_from_snapshot(App &app, const NwAudioSnapshot &snapshot,
         const bool large_jump = std::fabs(observed - predicted) > 0.25;
         const bool out_of_sync = observed < predicted - 0.02 ||
                                  observed > predicted + 0.02;
+        /* A backward jump that lands on the loop start is a real wrap, not a
+         * ruler seek. Queue a view reset so the needle stays on screen. */
+        if (app.clock_primed && was_playing && playing &&
+            observed < predicted - 0.05 && app.project.loop.enabled &&
+            std::fabs(observed - app.project.loop.left) <= 0.25) {
+            app.loop_wrap_pending = true;
+        }
         if (!app.clock_primed || playing != was_playing || large_jump ||
             out_of_sync || !playing) {
             app.clock_base_time = observed;
@@ -537,6 +563,11 @@ bool start_recording(App &app) {
     const double start = nw_audio_time(app.audio);
     app.recording_clips.clear();
     for (TrackModel *track : targets) {
+        ClipSource source;
+        source.stereo = true;
+        source.audio_sample_rate = static_cast<int>(rate);
+        source.audio_channels = 2;
+
         ClipModel clip;
         clip.id = app.project.allocate_id();
         clip.kind = ClipKind::Audio;
@@ -545,8 +576,7 @@ bool start_recording(App &app) {
         clip.offset = 0.0;
         clip.duration = 0.0;
         clip.active_length = 0;
-        clip.audio_sample_rate = static_cast<int>(rate);
-        clip.audio_channels = 2;
+        clip.source_id = app.project.add_clip_source(source)->id;
         track->clips.push_back(clip);
         if (app.editor) app.editor->select_clip(track->id, clip.id, false);
         app.recording_clips.push_back({track->id, clip.id, rate});
@@ -574,6 +604,8 @@ void drain_recordings(App &app, bool publish_now) {
     for (const RecordingClipRef &ref : app.recording_clips) {
         ClipModel *clip = find_clip_model(app, ref.track_id, ref.clip_id);
         if (!clip) continue;
+        ClipSource *source = app.project.find_source_by_id(clip->source_id);
+        if (!source) continue;
         bool clip_changed = false;
         for (;;) {
             const uint32_t frames = nw_audio_read_capture(
@@ -581,28 +613,29 @@ void drain_recordings(App &app, bool publish_now) {
                 app.record_scratch_r.data(),
                 static_cast<uint32_t>(kChunkFrames));
             if (frames == 0) break;
-            clip->audio_left.insert(clip->audio_left.end(),
-                                    app.record_scratch_l.begin(),
-                                    app.record_scratch_l.begin() + frames);
-            clip->audio_right.insert(clip->audio_right.end(),
-                                     app.record_scratch_r.begin(),
-                                     app.record_scratch_r.begin() + frames);
+            source->audio_left.insert(source->audio_left.end(),
+                                      app.record_scratch_l.begin(),
+                                      app.record_scratch_l.begin() + frames);
+            source->audio_right.insert(source->audio_right.end(),
+                                       app.record_scratch_r.begin(),
+                                       app.record_scratch_r.begin() + frames);
             clip_changed = true;
         }
         if (!clip_changed) continue;
         changed = true;
         const std::int64_t frames =
-            static_cast<std::int64_t>(clip->audio_left.size());
+            static_cast<std::int64_t>(source->audio_left.size());
         const double rate = ref.sample_rate > 0
                                 ? static_cast<double>(ref.sample_rate)
                                 : static_cast<double>(DEFAULT_SAMPLE_RATE);
         clip->active_length = frames;
         clip->duration = static_cast<double>(frames) / rate;
         clip->stereo = true;
-        clip->audio_channels = 2;
+        source->stereo = true;
+        source->audio_channels = 2;
         if (publish_now) {
-            generate_peaks(clip->audio_left, &clip->peaks);
-            generate_peaks(clip->audio_right, &clip->peaks_r);
+            generate_peaks(source->audio_left, &source->peaks);
+            generate_peaks(source->audio_right, &source->peaks_r);
         }
     }
 
@@ -633,6 +666,16 @@ void finish_recording(App &app) {
     app.recording_clips.clear();
     publish_project(app);
     set_status(app, "Recording stopped");
+}
+
+/* Stop rewinds the transport and brings the arrangement back to the start so
+ * the needle stays visible instead of being left behind off-screen. */
+void stop_transport(App &app) {
+    if (app.recording) finish_recording(app);
+    nw_audio_set_playing(app.audio, 0);
+    nw_audio_reset(app.audio);
+    app.arrangement.set_scroll_beats(0.0f);
+    app.static_dirty = true;
 }
 
 bool midi_velocity_focused(const App &app) {
@@ -905,7 +948,6 @@ void add_track_now(App &app) {
     selection.clear();
     selection.primary_track_id = track.id;
     app.static_dirty = true;
-    set_status(app, "Added " + track.name);
 }
 
 void delete_track_now(App &app, StableId track_id) {
@@ -1299,7 +1341,7 @@ int track_at_y(const App &app, float y, bool clamp_to_view) {
     return -1;
 }
 
-ClipHit hit_test_clip(const App &app, float x, float y) {
+ClipHit hit_test_clip(const App &app, float x, float y, bool additive = false) {
     ClipHit hit;
     if (!point_in(app.layout.arrange, x, y)) return hit;
 
@@ -1310,21 +1352,39 @@ ClipHit hit_test_clip(const App &app, float x, float y) {
     const float ppb = app.arrangement.pixels_per_beat();
     if (ppb <= 0.0f) return hit;
 
+    const EditorSelection &selection = app.editor->selection();
+    const std::size_t selected_count = selection.clip_ids.size();
+
     for (int i = app.arrangement.clip_count() - 1; i >= 0; --i) {
         const Clip &clip = app.arrangement.clip(i);
         if (clip.track != track_index) continue;
 
-        const float left = a.x +
-                           (clip.start_beat - app.arrangement.scroll_beats()) * ppb;
-        const float right = left + clip.length_beats * ppb;
-        const float visible_left = std::max(left, a.x);
-        const float visible_right = std::min(right, a.x + a.w);
-        if (x < visible_left || x > visible_right) continue;
+        const float raw_left = a.x +
+                               (clip.start_beat - app.arrangement.scroll_beats()) * ppb;
+        const float raw_right = raw_left + clip.length_beats * ppb;
+        const float gap = app.arrangement.clip_has_contiguous_next(i) ? 1.0f : 0.0f;
+        const float left = std::max(std::floor(raw_left), a.x);
+        const float right = std::min(std::floor(raw_right) - gap, a.x + a.w);
+        if (x < left || x > right) continue;
 
         DragMode mode = DragMode::Move;
-        if (right - left > 12.0f) {
-            if (x <= left + 6.0f) mode = DragMode::TrimLeft;
-            else if (x >= right - 6.0f) mode = DragMode::TrimRight;
+        /* Trimming is limited to the subtle border edges, and only when the
+         * click will leave precisely one clip selected. Ordinary clicks
+         * anywhere else on a clip are always moves. */
+        const bool clicked_selected = selection.contains(clip.id);
+        const std::size_t effective_count =
+            clicked_selected ? selected_count
+                             : (additive ? selected_count + 1 : 1);
+        const float clip_y =
+            std::floor(a.y + app.arrangement.track_top(track_index) -
+                       app.arrangement.vertical_scroll());
+        const Rect clip_rect =
+            rect(left, clip_y, right - left,
+                 app.arrangement.track_height(track_index));
+        const ClipHandleRects handles = clip_handle_rects(clip_rect);
+        if (handles.valid && effective_count == 1) {
+            if (point_in(handles.left, x, y)) mode = DragMode::TrimLeft;
+            else if (point_in(handles.right, x, y)) mode = DragMode::TrimRight;
         }
 
         hit.track_id = app.arrangement.track_id(track_index);
@@ -1590,7 +1650,7 @@ void bind_ui_shortcuts(App &app) {
         nw_audio_set_playing(app.audio, playing ? 1 : 0);
     });
     ui.bind_shortcut("transport.reset", UiKey::R, 0,
-                     [&app]() { nw_audio_reset(app.audio); });
+                     [&app]() { stop_transport(app); });
     ui.bind_shortcut("ui.close_popup", UiKey::Escape, 0,
                      [&app]() { app.ui.close_top_popup(); });
     ui.bind_shortcut("project.save", UiKey::S, ctrl,
@@ -2057,6 +2117,9 @@ void declare_ui(App &app) {
     }
 
     ui.begin_layer(UiLayer::Sidebar);
+    /* Scrolled track rows must not paint their controls into the ruler or
+     * transport above the header viewport. */
+    ui.set_widget_clip(headers);
     for (int i = 0; i < arr.track_count(); ++i) {
         const StableId track_id = arr.track_id(i);
         const float row_h_full = arr.track_height(i);
@@ -2086,12 +2149,14 @@ void declare_ui(App &app) {
         const std::string collapse_id = "track.collapse." + key;
 
         const float sidebar_x = headers.x + kTrackSidebarInset;
-        const float button_size = 24.0f;
+        /* All five header buttons share one size and one row so they line up
+         * with the vertically centered track title. */
+        const float button_size = kTrackHeaderButtonSize;
         const float button_gap = 6.0f;
         const float button_w = button_size * 4.0f + button_gap * 3.0f;
         const float button_x = headers.x + sidebar_w - kTrackSidebarInset -
                                button_w;
-        const float button_y = row_y + 8.0f;
+        const float button_y = row_y + kTrackHeaderTopOffset;
 
         ui.icon_button(collapse_id.c_str(),
                        collapsed ? IconId::Expanded : IconId::Collapsed,
@@ -2117,9 +2182,14 @@ void declare_ui(App &app) {
                           app.fx.plugin_scroll = 0;
                           app.fx.param_scroll_px = 0.0f;
                           app.fx.plugin_scroll_px = 0.0f;
+                          app.fx.param_scroll_target_px = 0.0f;
+                          app.fx.plugin_scroll_target_px = 0.0f;
                           app.ui.close_all_popups();
                           app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
                       });
+            if (Widget *widget = ui.find(fx_id.c_str())) {
+                widget->font = FontId::SmallButton;
+            }
             ui.toggle(solo_id.c_str(), "S",
                       rect(button_x + button_size + button_gap, button_y,
                            button_size, button_size),
@@ -2131,6 +2201,9 @@ void declare_ui(App &app) {
                           mix.solo = widget.value_bool;
                           set_track_mix(app, track_id, mix);
                       });
+            if (Widget *widget = ui.find(solo_id.c_str())) {
+                widget->font = FontId::SmallButton;
+            }
             ui.toggle(mute_id.c_str(), "M",
                       rect(button_x + (button_size + button_gap) * 2.0f,
                            button_y, button_size, button_size),
@@ -2142,6 +2215,9 @@ void declare_ui(App &app) {
                           mix.muted = widget.value_bool;
                           set_track_mix(app, track_id, mix);
                       });
+            if (Widget *widget = ui.find(mute_id.c_str())) {
+                widget->font = FontId::SmallButton;
+            }
             ui.icon_button(arm_id.c_str(), IconId::Record,
                            rect(button_x + (button_size + button_gap) * 3.0f,
                                 button_y, button_size, button_size),
@@ -2154,11 +2230,11 @@ void declare_ui(App &app) {
             if (Widget *widget = ui.find(arm_id.c_str())) {
                 widget->value_bool = track->record_armed;
                 widget->active_color = kThemeAccentRed;
-                widget->icon_size = 10;
+                widget->icon_size = 9;
             }
             ui.icon_button(
                 delete_id.c_str(), IconId::Close,
-                rect(sidebar_x, button_y, 20.0f, 20.0f),
+                rect(sidebar_x, button_y, button_size, button_size),
                 [&app, track_id](Widget &) {
                     app.delete_track_id = track_id;
                     app.ui.close_all_popups();
@@ -2170,7 +2246,7 @@ void declare_ui(App &app) {
                         true);
                 });
             if (Widget *widget = ui.find(delete_id.c_str())) {
-                widget->icon_size = 14;
+                widget->icon_size = 12;
             }
         }
 
@@ -2189,17 +2265,29 @@ void declare_ui(App &app) {
                     input_popup.c_str());
 
             if (ui.popup_open(input_popup.c_str())) {
-                const Rect popup =
-                    rect(sidebar_x, row_y + kTrackInputTopOffset + 32.0f,
-                         sidebar_w - 2.0f * kTrackSidebarInset, 120.0f);
-                ui.begin_popup(input_popup.c_str(), popup);
+                /* begin_popup preserves the width from UI::menu's click
+                 * handler (widget.rect.w) so the dropdown matches the button
+                 * exactly, but updates the height to grow with content. */
+                constexpr float kRowH = 22.0f; /* matches kListRowHeight */
+                const float list_h = static_cast<float>(input_sources.size()) * kRowH;
+                /* Leave the same 4px gap below the selector as the original
+                 * UI so the popup's soft shadow does not overlap the button. */
+                const float popup_y = row_y + kTrackInputTopOffset + 32.0f;
+                ui.begin_popup(input_popup.c_str(),
+                               rect(sidebar_x, popup_y,
+                                    sidebar_w - 2.0f * kTrackSidebarInset,
+                                    list_h + 8.0f));
                 int selected = -1;
                 for (std::size_t s = 0; s < input_sources.size(); ++s) {
                     if (input_sources[s] == display) selected = static_cast<int>(s);
                 }
+                /* Fill the popup interior edge-to-edge: an inset list makes
+                 * the dropdown narrower than the selector button above and
+                 * leaves its own soft shadow visibly wider than the menu. */
                 ui.list(input_list_id.c_str(), input_sources, selected,
-                        rect(popup.x + 4.0f, popup.y + 4.0f,
-                             popup.w - 8.0f, popup.h - 8.0f),
+                        rect(sidebar_x + 1.0f, popup_y + 1.0f,
+                             sidebar_w - 2.0f * kTrackSidebarInset - 2.0f,
+                             list_h),
                         [&app, track_id, input_popup, input_sources](Widget &widget) {
                             if (widget.selected_item >= 0 &&
                                 static_cast<std::size_t>(widget.selected_item) <
@@ -2284,6 +2372,7 @@ void declare_ui(App &app) {
                       }, true, 1);
         }
     }
+    ui.set_widget_clip(Rect{});
 
     const std::string master_fx_id = "master.fx.open";
     const std::string master_vol_id = "master.volume";
@@ -2298,6 +2387,8 @@ void declare_ui(App &app) {
                       app.fx.plugin_scroll = 0;
                       app.fx.param_scroll_px = 0.0f;
                       app.fx.plugin_scroll_px = 0.0f;
+                      app.fx.param_scroll_target_px = 0.0f;
+                      app.fx.plugin_scroll_target_px = 0.0f;
                       app.ui.close_all_popups();
                       app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
                   });
@@ -2383,11 +2474,7 @@ void declare_ui(App &app) {
                        });
     add_transport_icon("transport.stop", IconId::Stop,
                        x + 2.0f * (wide + gap), wide, kMediaIcon, false,
-                       kThemeAccent, [&app](Widget &) {
-                           if (app.recording) finish_recording(app);
-                           nw_audio_set_playing(app.audio, 0);
-                           nw_audio_reset(app.audio);
-                       });
+                       kThemeAccent, [&app](Widget &) { stop_transport(app); });
     add_transport_icon("transport.record", IconId::Record,
                        x + 3.0f * (wide + gap), wide, kMediaIcon,
                        app.recording, kThemeAccentRed, [&app](Widget &) {
@@ -2397,7 +2484,7 @@ void declare_ui(App &app) {
                                start_recording(app);
                            }
                        });
-    const float add_track_x = x + 4.0f * (wide + gap);
+    const float add_track_x = x + 4.0f * (wide + gap) + 12.0f;
     const float metronome_x = add_track_x + small + gap;
     const float tempo_x = metronome_x + small + gap;
     add_transport_icon("track.add", IconId::AddTrack, add_track_x, small,
@@ -2448,6 +2535,13 @@ void declare_ui(App &app) {
     tempo_widget.medium_bg = true;
     tempo_widget.center_text = true;
 
+    add_transport_icon("transport.snap", IconId::Snap,
+                       toolbar.w - 96.0f, 40.0f, kControlIcon,
+                       app.editor->snap().enabled, kThemeAccentBlue,
+                       [&app](Widget &) {
+                           app.editor->snap().enabled =
+                               !app.editor->snap().enabled;
+                       });
     add_transport_icon("files.toggle", IconId::Files,
                        toolbar.w - 50.0f, 40.0f, kStandardIcon,
                        app.files.open, kThemeAccentBlue,
@@ -2462,12 +2556,12 @@ void declare_ui(App &app) {
                        scroll_ruler_page(app, true);
                    });
     if (Widget *widget = ui.find("ruler.scroll.left")) {
-        widget->icon_size = 10;
+        widget->icon_size = 16;
         widget->value_bool = true;
         widget->active_color = c255(214, 220, 234);
     }
     if (Widget *widget = ui.find("ruler.scroll.right")) {
-        widget->icon_size = 10;
+        widget->icon_size = 16;
         widget->value_bool = true;
         widget->active_color = c255(214, 220, 234);
     }
@@ -2477,12 +2571,6 @@ void declare_ui(App &app) {
         ui.begin_popup("app.menu", menu);
         ui.custom("app.menu.bg", menu, [](Renderer &renderer, const Rect &r) {
             renderer.rectf(r, kThemeDropdownBg);
-            renderer.rectf(rect(r.x, r.y, r.w, 1.0f), kThemeBgBorder);
-            renderer.rectf(rect(r.x, r.y + r.h - 1.0f, r.w, 1.0f),
-                           kThemeBgBorder);
-            renderer.rectf(rect(r.x, r.y, 1.0f, r.h), kThemeBgBorder);
-            renderer.rectf(rect(r.x + r.w - 1.0f, r.y, 1.0f, r.h),
-                           kThemeBgBorder);
         });
         const char *labels[] = {
             "Save Project", "Save Project As...", "Open Project",
@@ -2907,6 +2995,9 @@ void declare_ui(App &app) {
                     std::max(0.0f, param_scroll_content_h - params_rect.h);
                 app.fx.param_scroll_px = std::max(
                     0.0f, std::min(app.fx.param_scroll_px, param_scroll_max));
+                app.fx.param_scroll_target_px = std::max(
+                    0.0f, std::min(app.fx.param_scroll_target_px,
+                                   param_scroll_max));
 
                 /* The legacy panel adds its 6px container padding before the
                  * 12px cell padding used by the control collector. Its scroll
@@ -3032,8 +3123,17 @@ void declare_ui(App &app) {
                                  item.w, 28.0f),
                             params_rect);
                         if (box.w <= 0.0f || box.h <= 0.0f) break;
+                        /* Truncate the IR file name with 8px side padding so
+                         * long paths fit inside the button. */
+                        const float text_pad = 16.0f; /* 8px on each side */
+                        const float prefix_w =
+                            app.renderer.text_width("FILE: ", FontId::Small);
+                        const float max_file_w =
+                            std::max(0.0f, box.w - text_pad - prefix_w);
+                        const std::string truncated =
+                            fx_ellipsize(app.renderer, file_label, max_file_w);
                         ui.button(
-                            id.c_str(), ("FILE: " + file_label).c_str(),
+                            id.c_str(), ("FILE: " + truncated).c_str(),
                             box,
                             [&app, selected_index](Widget &) {
                                 open_file_browser_chooser(
@@ -3053,6 +3153,7 @@ void declare_ui(App &app) {
                         app.fx.param_scroll_px, 0.0f, param_scroll_max, true,
                         [&app](Widget &widget) {
                             app.fx.param_scroll_px = widget.value;
+                            app.fx.param_scroll_target_px = widget.value;
                         },
                         param_scroll_content_h > 0.0f
                             ? params_rect.h / param_scroll_content_h : 1.0f);
@@ -3069,6 +3170,9 @@ void declare_ui(App &app) {
             app.fx.plugin_scroll = plugin_grid.scroll;
             app.fx.plugin_scroll_px = std::max(
                 0.0f, std::min(app.fx.plugin_scroll_px,
+                               static_cast<float>(plugin_grid.scroll_max_px)));
+            app.fx.plugin_scroll_target_px = std::max(
+                0.0f, std::min(app.fx.plugin_scroll_target_px,
                                static_cast<float>(plugin_grid.scroll_max_px)));
 
             if (app.plugins.empty()) {
@@ -3125,6 +3229,7 @@ void declare_ui(App &app) {
                         static_cast<float>(plugin_grid.scroll_max_px), true,
                         [&app](Widget &widget) {
                             app.fx.plugin_scroll_px = widget.value;
+                            app.fx.plugin_scroll_target_px = widget.value;
                         },
                         plugin_grid.visible_ratio);
                 }
@@ -3290,9 +3395,9 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
         }
     } else if (clicked && over_arrange) {
         if (detect_double_click_midi(app, mouse_x, mouse_y)) return;
-        const ClipHit hit = hit_test_clip(app, mouse_x, mouse_y);
+        const ClipHit hit = hit_test_clip(app, mouse_x, mouse_y, additive);
         if (hit.valid()) {
-            editor.select_clip(hit.track_id, hit.clip_id, additive);
+            editor.select_or_focus_clip(hit.track_id, hit.clip_id, additive);
             app.static_dirty = true;
             editor.begin_clip_drag(hit.track_id, hit.clip_id, hit.mode,
                                    time_at_x(app, mouse_x));
@@ -3367,8 +3472,8 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
         if (grid.scroll_max_px > 0) {
             const float delta = yoffset > 0.0 ? -4.0f
                                 : (yoffset < 0.0 ? 4.0f : 0.0f);
-            app->fx.plugin_scroll_px = std::max(
-                0.0f, std::min(app->fx.plugin_scroll_px + delta,
+            app->fx.plugin_scroll_target_px = std::max(
+                0.0f, std::min(app->fx.plugin_scroll_target_px + delta,
                                static_cast<float>(grid.scroll_max_px)));
         } else {
             const int delta = yoffset > 0.0 ? -1 : (yoffset < 0.0 ? 1 : 0);
@@ -3399,11 +3504,14 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     const bool zoom =
         glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
         glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
-    if (zoom && yoffset != 0.0) {
+    if (zoom && (yoffset != 0.0 || xoffset != 0.0)) {
+        /* Legacy zoom is a fixed 3% per wheel notch (no acceleration) and
+         * wheel-up zooms in. Keep the beat under the pointer anchored. */
+        const double amount = yoffset != 0.0 ? yoffset : xoffset;
         const float local_x = clampf(fx - a.x, 0.0f, a.w);
         const double anchor_beat =
             arr.scroll_beats() + static_cast<double>(local_x / arr.pixels_per_beat());
-        const float factor = yoffset > 0.0 ? 1.0f / 1.15f : 1.15f;
+        const float factor = amount > 0.0 ? 1.03f : 1.0f / 1.03f;
         arr.set_pixels_per_beat(arr.pixels_per_beat() * factor);
         const double new_scroll =
             anchor_beat - static_cast<double>(local_x / arr.pixels_per_beat());
@@ -3415,14 +3523,12 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
         const float units = xoffset != 0.0 ? static_cast<float>(xoffset)
                                            : static_cast<float>(yoffset);
         const float pan = units * 40.0f / arr.pixels_per_beat();
-        arr.set_scroll_beats(arr.scroll_beats() - pan);
+        arr.add_scroll_beats_smooth(-pan);
     } else if (yoffset != 0.0 &&
                (point_in(a, fx, fy) ||
                 point_in(app->layout.track_headers, fx, fy))) {
-        arr.set_vertical_scroll(
-            arr.vertical_scroll() -
-                static_cast<float>(yoffset) * arr.track_height(0) * 0.5f,
-            a.h);
+        arr.add_vertical_scroll_smooth(
+            -static_cast<float>(yoffset) * arr.track_height(0) * 0.5f, a.h);
     } else {
         return;
     }
@@ -3562,6 +3668,8 @@ int main(int argc, char **argv) {
             app.fx.plugin_scroll = 0;
             app.fx.param_scroll_px = 0.0f;
             app.fx.plugin_scroll_px = 0.0f;
+            app.fx.param_scroll_target_px = 0.0f;
+            app.fx.plugin_scroll_target_px = 0.0f;
             const std::string uri =
                 std::strcmp(fx, "polysynth") == 0
                     ? "https://grumpydog.dev/plugins/polysynth" : fx;
@@ -3743,6 +3851,13 @@ int main(int argc, char **argv) {
         const bool playing = snapshot.playing;
         const double playhead_time =
             display_time_from_snapshot(app, snapshot, now);
+        if (app.loop_wrap_pending) {
+            app.loop_wrap_pending = false;
+            const float beat = static_cast<float>(
+                app.arrangement.beat_from_time(app.project.loop.left));
+            app.arrangement.set_scroll_beats(std::max(0.0f, beat));
+            app.static_dirty = true;
+        }
 
         int window_width = 0;
         int window_height = 0;
@@ -3792,6 +3907,16 @@ int main(int argc, char **argv) {
                 handle_midi_input_result(app, input);
             }
         }
+
+        /* Ease queued wheel targets before layout/hit testing so the visible
+         * scroll position matches what the user sees. */
+        const bool arrangement_easing = app.arrangement.update_smooth_scroll(
+            static_cast<int>(app.layout.arrange.w), app.layout.arrange.h);
+        app.fx.param_scroll_px = ease_scroll_value(
+            app.fx.param_scroll_px, app.fx.param_scroll_target_px);
+        app.fx.plugin_scroll_px = ease_scroll_value(
+            app.fx.plugin_scroll_px, app.fx.plugin_scroll_target_px);
+        if (arrangement_easing) app.static_dirty = true;
 
         nw::perf_begin_sample();
         app.ui.begin(frame_x, frame_y, mouse_down, clicked, released);

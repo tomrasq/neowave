@@ -506,15 +506,23 @@ void test_bounce_is_undoable_clip_insertion() {
     CHECK_EQ(bounced.id != source.id, true);
     CHECK(bounced.kind == ClipKind::Audio);
     CHECK(bounced.stereo);
-    CHECK_EQ(bounced.audio_sample_rate, 48000);
-    CHECK_EQ(bounced.audio_channels, 2);
-    CHECK_EQ(bounced.audio_left.size(), bounced.audio_right.size());
-    CHECK(bounced.audio_left.size() > 0);
-    CHECK(!bounced.peaks.empty());
-    CHECK(!bounced.peaks_r.empty());
+    const ClipSource *bounced_source =
+        project.find_source_by_id(bounced.source_id);
+    CHECK(bounced_source != nullptr);
+    if (bounced_source) {
+        CHECK_EQ(bounced_source->audio_sample_rate, 48000);
+        CHECK_EQ(bounced_source->audio_channels, 2);
+        CHECK_EQ(bounced_source->audio_left.size(),
+                 bounced_source->audio_right.size());
+        CHECK(bounced_source->audio_left.size() > 0);
+        CHECK(!bounced_source->peaks.empty());
+        CHECK(!bounced_source->peaks_r.empty());
+        CHECK_NEAR(bounced.duration,
+                   static_cast<double>(bounced_source->audio_left.size()) /
+                       48000.0,
+                   1e-9);
+    }
     CHECK_NEAR(bounced.start_time, source.start_time + source.duration, 1e-9);
-    CHECK_NEAR(bounced.duration,
-               static_cast<double>(bounced.audio_left.size()) / 48000.0, 1e-9);
     CHECK_EQ(editor.selection().primary_clip_id, bounced.id);
 
     editor.undo();

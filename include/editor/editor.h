@@ -157,6 +157,9 @@ struct DragState {
     StableId primary_track_id = kInvalidStableId;
     StableId primary_clip_id = kInvalidStableId;
     double grab_time = 0.0;
+    /* Pointer time at mouse-down. A click with no pointer movement must never
+     * snap an off-grid clip into place. */
+    double press_time = 0.0;
     std::vector<ClipGeometry> before;
 };
 
@@ -181,6 +184,10 @@ public:
     void clear_selection();
     void select_all();
     bool select_clip(StableId track_id, StableId clip_id, bool additive);
+    /* Mouse-down selection: keeps an existing multi-selection intact when the
+     * clicked clip is already selected, and only updates the primary anchor. */
+    bool select_or_focus_clip(StableId track_id, StableId clip_id,
+                              bool additive);
 
     bool begin_clip_drag(StableId track_id, StableId clip_id, DragMode mode,
                          double press_time, std::string *error = nullptr);

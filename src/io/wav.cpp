@@ -295,6 +295,12 @@ bool build_wav_import_clip(const WavBuffer &source, int target_rate,
         std::max<std::size_t>(1, static_cast<std::size_t>(
                                      std::llround(static_cast<double>(frames) * ratio)));
 
+    ClipSource source_data;
+    source_data.wav_file = source_name;
+    source_data.audio_sample_rate = target_rate;
+    source_data.audio_channels = 1;
+    source_data.audio_left.resize(out_frames);
+
     ClipModel clip;
     clip.id = project->allocate_id();
     clip.kind = ClipKind::Audio;
@@ -304,10 +310,6 @@ bool build_wav_import_clip(const WavBuffer &source, int target_rate,
     clip.duration = static_cast<double>(out_frames) /
                     static_cast<double>(target_rate);
     clip.active_length = static_cast<std::int64_t>(out_frames);
-    clip.audio_sample_rate = target_rate;
-    clip.audio_channels = 1;
-    clip.wav_file = source_name;
-    clip.audio_left.resize(out_frames);
 
     const std::size_t channels = static_cast<std::size_t>(source.channels);
     for (std::size_t i = 0; i < out_frames; ++i) {
@@ -325,9 +327,11 @@ bool build_wav_import_clip(const WavBuffer &source, int target_rate,
             const float b = source.samples[high * channels + c];
             sum += static_cast<double>(a + (b - a) * mix);
         }
-        clip.audio_left[i] = static_cast<float>(sum / static_cast<double>(channels));
+        source_data.audio_left[i] =
+            static_cast<float>(sum / static_cast<double>(channels));
     }
-    generate_peaks(clip.audio_left, &clip.peaks);
+    generate_peaks(source_data.audio_left, &source_data.peaks);
+    clip.source_id = project->add_clip_source(source_data)->id;
 
     *out = std::move(clip);
     return true;

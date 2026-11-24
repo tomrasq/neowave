@@ -45,17 +45,20 @@ void reassign_note_ids(ClipModel *clip, ProjectModel *project) {
     }
 }
 
-double available_duration(const ClipModel &clip, double tempo) {
-    if (clip.kind == ClipKind::Audio && clip.has_audio_data()) {
-        const int rate = clip.audio_sample_rate > 0 ? clip.audio_sample_rate
-                                                    : DEFAULT_SAMPLE_RATE;
-        return std::max(0.0, static_cast<double>(clip.frame_count()) /
-                                 static_cast<double>(rate) -
-                                 clip.offset);
+double available_duration(const ClipModel &clip, const ProjectModel &project) {
+    if (clip.kind == ClipKind::Audio) {
+        const ClipSource *source = project.source_for(clip);
+        if (source && source->has_audio_data()) {
+            const int rate = source->audio_sample_rate > 0
+                                 ? source->audio_sample_rate
+                                 : DEFAULT_SAMPLE_RATE;
+            return std::max(0.0, static_cast<double>(source->frame_count()) /
+                                     static_cast<double>(rate) - clip.offset);
+        }
     }
-    if (clip.kind == ClipKind::Midi && clip.length_ticks > 0) {
-        return ticks_to_seconds(clip.length_ticks, tempo);
-    }
+    /* MIDI has no source PCM to run out of. length_ticks follows the current
+     * clip length, so using it as a cap would make a shrunken clip impossible
+     * to stretch back out. */
     return std::numeric_limits<double>::infinity();
 }
 
@@ -164,6 +167,19 @@ bool Editor::select_clip(StableId track_id, StableId clip_id, bool additive) {
     selection_.primary_track_id = track_id;
     selection_.primary_clip_id = clip_id;
     return true;
+}
+
+bool Editor::select_or_focus_clip(StableId track_id, StableId clip_id,
+                                  bool additive) {
+    if (!additive && selection_.contains(clip_id)) {
+        if (!find_clip(track_id, clip_id)) return false;
+        /* The clip is already part of the selection. Keep every selected clip
+         * selected so a drag moves the whole group. */
+        selection_.primary_track_id = track_id;
+        selection_.primary_clip_id = clip_id;
+        return true;
+    }
+    return select_clip(track_id, clip_id, additive);
 }
 
 TrackModel *Editor::find_track(StableId track_id) {
@@ -432,6 +448,7 @@ bool Editor::begin_clip_drag(StableId track_id, StableId clip_id, DragMode mode,
     drag_.mode = mode;
     drag_.primary_track_id = track_id;
     drag_.primary_clip_id = clip_id;
+    drag_.press_time = press_time;
     drag_.before.reserve(refs.size());
     for (const Ref &ref : refs) {
         const ClipModel &source = project_->tracks[ref.track_index].clips[ref.clip_index];
@@ -460,7 +477,12 @@ EditFlags Editor::drag_clip_to(double mouse_time, bool bypass_snap) {
 
     if (drag_.mode == DragMode::Move) {
         const double raw_start = mouse_time - drag_.grab_time;
-        const double new_primary_start = snap_time(raw_start, bypass_snap);
+        /* On mouse-down the pointer is still at the grab point. Applying snap
+         * there would teleport an off-grid clip on a simple click. */
+        const bool stationary = std::fabs(mouse_time - drag_.press_time) < 1e-9;
+        const double new_primary_start = stationary
+                                             ? drag_.before.front().start_time
+                                             : snap_time(raw_start, bypass_snap);
         const double delta = new_primary_start - drag_.before.front().start_time;
         double min_start = std::numeric_limits<double>::infinity();
         for (const ClipGeometry &geometry : drag_.before) {
@@ -494,8 +516,7 @@ EditFlags Editor::drag_clip_to(double mouse_time, bool bypass_snap) {
         } else {
             const double requested_end = mouse_time - drag_.grab_time;
             const double max_duration =
-                std::max(kMinClipDuration,
-                         available_duration(*clip, project_->tempo));
+                std::max(kMinClipDuration, available_duration(*clip, *project_));
             next.duration = std::min(
                 max_duration,
                 std::max(kMinClipDuration, requested_end - original.start_time));
@@ -626,6 +647,7 @@ EditFlags Editor::duplicate_selected() {
     std::vector<EditCommand> commands;
     for (const Ref &ref : refs) {
         const ClipModel &source = project_->tracks[ref.track_index].clips[ref.clip_index];
+        /* Duplicate shares the audio source; only the instance is new. */
         ClipModel copy = source;
         copy.id = project_->allocate_id();
         copy.legacy_id = 0;
@@ -770,21 +792,27 @@ EditFlags Editor::bounce_selected_midi_clip(uint32_t sample_rate,
     const int source_index = clip_index(track->id, source->id);
     if (source_index < 0) return fail("clip not found");
 
+    const double bounced_duration =
+        static_cast<double>(bounce.left.size()) / static_cast<double>(sample_rate);
+    const auto bounced_frames = static_cast<std::int64_t>(bounce.left.size());
+    ClipSource source_data;
+    source_data.stereo = true;
+    source_data.audio_sample_rate = static_cast<int>(sample_rate);
+    source_data.audio_channels = 2;
+    source_data.audio_left = std::move(bounce.left);
+    source_data.audio_right = std::move(bounce.right);
+    generate_peaks(source_data.audio_left, &source_data.peaks);
+    generate_peaks(source_data.audio_right, &source_data.peaks_r);
+
     ClipModel bounced;
     bounced.id = project_->allocate_id();
     bounced.kind = ClipKind::Audio;
     bounced.stereo = true;
     bounced.start_time = source->start_time + source->duration;
     bounced.offset = 0.0;
-    bounced.duration =
-        static_cast<double>(bounce.left.size()) / static_cast<double>(sample_rate);
-    bounced.active_length = static_cast<std::int64_t>(bounce.left.size());
-    bounced.audio_sample_rate = static_cast<int>(sample_rate);
-    bounced.audio_channels = 2;
-    bounced.audio_left = std::move(bounce.left);
-    bounced.audio_right = std::move(bounce.right);
-    generate_peaks(bounced.audio_left, &bounced.peaks);
-    generate_peaks(bounced.audio_right, &bounced.peaks_r);
+    bounced.duration = bounced_duration;
+    bounced.active_length = bounced_frames;
+    bounced.source_id = project_->add_clip_source(source_data)->id;
 
     const EditorSelection before = selection_;
     InsertClip edit;
@@ -1004,7 +1032,10 @@ EditFlags Editor::paste_at(double playhead_time, int anchor_track_index) {
 
     const EditorSelection before = selection_;
     EditorSelection after;
-    const double time_offset = playhead_time - clipboard_.min_start;
+    /* Snap enabled: land the earliest pasted clip on the nearest grid mark.
+     * Snap disabled: paste exactly at the playhead. */
+    const double paste_time = snap_time(playhead_time);
+    const double time_offset = paste_time - clipboard_.min_start;
     std::unordered_map<int, int> group_remap;
     std::unordered_map<int, std::size_t> insert_counters;
 
@@ -1015,6 +1046,8 @@ EditFlags Editor::paste_at(double playhead_time, int anchor_track_index) {
             return kEditNone;
         }
 
+        /* Placement-only copy: source_id stays intact so pasted audio clips
+         * share one pool entry instead of duplicating PCM and peak data. */
         ClipModel copy = entry.clip;
         copy.id = project_->allocate_id();
         copy.legacy_id = 0;
