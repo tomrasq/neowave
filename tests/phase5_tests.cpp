@@ -80,8 +80,11 @@ void test_layout() {
     CHECK_NEAR(big.ruler.w, 1372.0f, 0.001f);
     CHECK_NEAR(big.arrange.x, 260.0f, 0.001f);
     CHECK_NEAR(big.arrange.y, 100.0f, 0.001f);
-    CHECK_NEAR(big.arrange.w, 1372.0f, 0.001f);
+    /* Arrangement extends under the meter overlay; the ruler stops before it. */
+    CHECK_NEAR(big.arrange.w, 1420.0f, 0.001f);
     CHECK_NEAR(big.arrange.h, 726.0f, 0.001f);
+    CHECK_NEAR(big.master.w, 1420.0f, 0.001f);
+    CHECK_NEAR(big.hscrollbar.w, 1420.0f, 0.001f);
     CHECK_NEAR(big.master.y, 830.0f, 0.001f);
     CHECK_NEAR(big.master.h, 88.0f, 0.001f);
     CHECK_NEAR(big.hscrollbar.y, 922.0f, 0.001f);
@@ -94,8 +97,12 @@ void test_layout() {
     CHECK_EQ(small.height, 360);
     CHECK_NEAR(small.toolbar.h, 60.0f, 0.001f);
     CHECK_NEAR(small.ruler.h, 40.0f, 0.001f);
-    CHECK_NEAR(small.arrange.w, 332.0f, 0.001f);
+    CHECK_NEAR(small.ruler.w, 332.0f, 0.001f);
+    CHECK_NEAR(small.arrange.w, 380.0f, 0.001f);
     CHECK_NEAR(small.arrange.h, 146.0f, 0.001f);
+    CHECK(small.ruler.x + small.ruler.w <= small.arrange.x + small.arrange.w);
+    CHECK(small.meters.x >= 0.0f && small.meters.y >= 0.0f);
+    CHECK(small.master.y >= 0.0f && small.hscrollbar.y >= 0.0f);
     CHECK_NEAR(small.master.y, 250.0f, 0.001f);
     CHECK_NEAR(small.hscrollbar.y, 342.0f, 0.001f);
     CHECK_NEAR(small.meters.x, 592.0f, 0.001f);

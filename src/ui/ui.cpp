@@ -17,12 +17,13 @@ void bottom_shadow(Renderer &renderer, const Rect &r, Color c) {
     renderer.rectf(rect(r.x, r.y + r.h - 1.0f, r.w, 1.0f), c);
 }
 
+/* Old popups cast stacked full translucent rectangles, not a 1px line. */
 void soft_shadow(Renderer &renderer, const Rect &r) {
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 5; i >= 1; --i) {
+        const float spread = static_cast<float>(i);
         const float alpha = static_cast<float>(2 + (6 - i) * 3) / 255.0f;
-        renderer.rectf(rect(r.x - static_cast<float>(i),
-                            r.y + 1.0f + static_cast<float>(i),
-                            r.w + static_cast<float>(i * 2), 1.0f),
+        renderer.rectf(rect(r.x - spread, r.y - spread + 1.0f,
+                            r.w + spread * 2.0f, r.h + spread * 2.0f),
                        rgba(30.0f / 255.0f, 33.0f / 255.0f,
                             44.0f / 255.0f, alpha));
     }
@@ -138,6 +139,10 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->icon = spec.icon;
         widget->icon_size = spec.icon_size;
         widget->active_color = spec.active_color;
+        widget->transparent = spec.transparent;
+        widget->align_left = spec.align_left;
+        widget->medium_bg = spec.medium_bg;
+        widget->center_text = spec.center_text;
         widget->items = spec.items;
         widget->vertical = spec.vertical;
         widget->scroll_min = spec.scroll_min;
@@ -864,9 +869,6 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     const Rect &r = widget.rect;
     if (r.w <= 0.0f || r.h <= 0.0f) return;
 
-    const Color focus_shadow =
-        widget.focused ? kThemeAccentBlue : kThemeShadow;
-
     switch (widget.kind) {
     case WidgetKind::Custom:
         if (widget.on_draw) widget.on_draw(renderer, r);
@@ -874,12 +876,23 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
 
     case WidgetKind::Button:
     case WidgetKind::Menu: {
-        Color bg = kThemeButton;
-        if (widget.pressed) bg = kThemeButtonActive;
-        else if (widget.hover) bg = kThemeBgLight;
-        renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        bottom_shadow(renderer, r, focus_shadow);
-        draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
+        if (widget.transparent) {
+            if (widget.pressed) renderer.rectf(r, kThemeButtonActive);
+            else if (widget.hover) renderer.rectf(r, kThemeBgLight);
+        } else {
+            Color bg = kThemeButton;
+            if (widget.pressed) bg = kThemeButtonActive;
+            else if (widget.hover) bg = kThemeButtonLight;
+            bottom_shadow(renderer, r, kThemeShadow);
+            renderer.rectf(r, bg);
+        }
+        if (widget.align_left) {
+            renderer.text(r.x + 6.0f,
+                          r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f,
+                          widget.label.c_str(), kThemeText, FontId::Small);
+        } else {
+            draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
+        }
         if (widget.kind == WidgetKind::Menu && r.w > 26.0f) {
             renderer.rectf(rect(r.x + r.w - 14.0f, r.y + r.h * 0.5f - 2.0f,
                                 6.0f, 2.0f), kThemeTextDim);
@@ -890,15 +903,15 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     case WidgetKind::IconButton: {
         Color bg = kThemeButton;
         if (widget.pressed) bg = kThemeButtonActive;
-        else if (widget.hover) bg = kThemeBgLight;
+        else if (widget.hover) bg = kThemeButtonLight;
         if (widget.value_bool) bg = widget.active_color;
-        renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        bottom_shadow(renderer, r, focus_shadow);
+        if (!widget.value_bool) bottom_shadow(renderer, r, kThemeShadow);
+        renderer.rectf(r, bg);
         const float size = static_cast<float>(widget.icon_size);
         renderer.icon(widget.icon,
                       rect(r.x + (r.w - size) * 0.5f,
                            r.y + (r.h - size) * 0.5f, size, size),
-                      widget.value_bool ? kThemeButtonLight : kThemeText);
+                      kThemeText);
         break;
     }
 
@@ -906,9 +919,9 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         Color bg = kThemeButton;
         if (widget.value_bool) bg = widget.active_color;
         else if (widget.pressed) bg = kThemeButtonActive;
-        else if (widget.hover) bg = kThemeBgLight;
-        renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        bottom_shadow(renderer, r, focus_shadow);
+        else if (widget.hover) bg = kThemeButtonLight;
+        if (!widget.value_bool) bottom_shadow(renderer, r, kThemeShadow);
+        renderer.rectf(r, bg);
         draw_text_centered(renderer, r, widget.label.c_str(), kThemeText);
         break;
     }
@@ -916,9 +929,9 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     case WidgetKind::Radio: {
         Color bg = kThemeButton;
         if (widget.pressed) bg = kThemeButtonActive;
-        else if (widget.hover) bg = kThemeBgLight;
-        renderer.rectf_rounded(r, bg, kUiCornerRadius);
-        bottom_shadow(renderer, r, focus_shadow);
+        else if (widget.hover) bg = kThemeButtonLight;
+        bottom_shadow(renderer, r, kThemeShadow);
+        renderer.rectf(r, bg);
 
         const Rect box = rect(r.x + 7.0f, r.y + (r.h - 12.0f) * 0.5f,
                               12.0f, 12.0f);
@@ -949,8 +962,8 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
                 (widget.value - widget.min_value) / span)) : 0.0f;
 
         if (widget.vertical_slider) {
-            renderer.rectf_rounded(r, kThemeButton, kUiCornerRadius);
-            bottom_shadow(renderer, r, focus_shadow);
+            bottom_shadow(renderer, r, kThemeShadow);
+            renderer.rectf(r, kThemeButton);
             const float thumb_h = std::min(10.0f, std::max(4.0f, r.h * 0.12f));
             const float travel = std::max(0.0f, r.h - thumb_h);
             const float thumb_y = r.y + (1.0f - t) * travel;
@@ -978,41 +991,62 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
             break;
         }
 
-        renderer.rectf_rounded(r, kThemeButton, kUiCornerRadius);
-        bottom_shadow(renderer, r, focus_shadow);
         const float text_y =
             r.y + (r.h - renderer.text_height(FontId::Small)) * 0.5f;
-        const float label_w = renderer.text_width(widget.label.c_str(), FontId::Small);
-        if (!widget.label.empty() && r.w > label_w + 40.0f) {
-            renderer.text(r.x + 6.0f, text_y, widget.label.c_str(),
-                          kThemeTextDim, FontId::Small);
+        float label_w = 0.0f;
+        if (!widget.label.empty()) {
+            /* nw_labeled_slider() measures the label plus a 6px gap, then
+             * nw_text_at_f() draws it with its own 4px inset. */
+            label_w = renderer.text_width(widget.label.c_str(), FontId::Small) + 10.0f;
+            label_w = std::min(label_w, std::max(0.0f, r.w - 24.0f));
+            renderer.text(r.x + 4.0f, text_y, widget.label.c_str(),
+                          kThemeText, FontId::Small);
         }
-        const float value_w = renderer.text_width(value_buf, FontId::Small);
-        renderer.text(r.x + r.w - value_w - 6.0f, text_y, value_buf,
-                      kThemeTextLight, FontId::Small);
+        float slider_x = r.x;
+        float slider_w = r.w;
+        if (label_w > 0.0f) {
+            slider_x += label_w + 6.0f;
+            slider_w = std::max(0.0f, slider_w - label_w - 6.0f);
+        }
+        if (slider_w < 8.0f) {
+            slider_x = r.x;
+            slider_w = r.w;
+        }
 
-        const float thumb_w = widget.compact ? 4.0f : 8.0f;
-        const float travel = std::max(0.0f, r.w - thumb_w);
-        const float thumb_x = r.x + t * travel;
-        const float track_h = widget.compact ? 3.0f : 7.0f;
-        const float track_y = r.y + r.h - track_h - (widget.compact ? 2.0f : 1.0f);
-        renderer.rectf(rect(r.x, track_y, r.w, track_h), kThemeBgMedium);
-        renderer.rectf(rect(r.x, track_y, std::max(0.0f, thumb_x - r.x), track_h),
-                       kThemeSliderFill);
-        renderer.rectf(rect(thumb_x, track_y - 1.0f, thumb_w, track_h + 2.0f),
+        bottom_shadow(renderer, rect(slider_x, r.y, slider_w, r.h),
+                      kThemeShadow);
+        renderer.rectf(rect(slider_x, r.y, slider_w, r.h), kThemeBgMedium);
+
+        const float thumb_w = 8.0f;
+        const float travel = std::max(0.0f, slider_w - thumb_w);
+        const float thumb_x = slider_x + t * travel;
+        if (thumb_x > slider_x) {
+            renderer.rectf(rect(slider_x, r.y, thumb_x - slider_x, r.h),
+                           kThemeSliderFill);
+        }
+        renderer.rectf(rect(thumb_x, r.y - 1.0f, thumb_w, r.h + 2.0f),
                        kThemeSliderThumb);
+        renderer.text(slider_x + 2.0f, text_y, value_buf,
+                      kThemeTextLight, FontId::Small);
         break;
     }
 
     case WidgetKind::TextField: {
-        renderer.rectf_rounded(r, widget.focused ? kThemeButtonLight : kThemeButton,
-                               kUiCornerRadius);
-        bottom_shadow(renderer, r, focus_shadow);
-        renderer.text(r.x + 6.0f, r.y + (r.h - renderer.text_height()) * 0.5f,
+        Color bg = kThemeButton;
+        if (widget.focused) bg = kThemeButtonLight;
+        else if (widget.hover) bg = widget.medium_bg ? kThemeBgLight : kThemeButtonLight;
+        else if (widget.medium_bg) bg = kThemeBgMedium;
+        bottom_shadow(renderer, r, kThemeShadow);
+        renderer.rectf(r, bg);
+        const float text_w = renderer.text_width(widget.text.c_str(), FontId::Mono);
+        const float text_x = widget.center_text
+            ? r.x + std::max(0.0f, (r.w - text_w) * 0.5f)
+            : r.x + 6.0f;
+        renderer.text(text_x, r.y + (r.h - renderer.text_height()) * 0.5f,
                       widget.text.c_str(), kThemeText, FontId::Mono);
         if (widget.focused) {
             const std::string prefix = widget.text.substr(0, widget.cursor);
-            const float caret_x = r.x + 6.0f +
+            const float caret_x = text_x +
                 renderer.text_width(prefix.c_str(), FontId::Mono);
             renderer.rectf(rect(caret_x, r.y + 5.0f, 1.0f, r.h - 10.0f),
                            kThemeAccentBlue);
@@ -1021,8 +1055,8 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     }
 
     case WidgetKind::List: {
-        renderer.rectf_rounded(r, kThemeDropdownBg, kUiCornerRadius);
         bottom_shadow(renderer, r, kThemeShadow);
+        renderer.rectf(r, kThemeDropdownBg);
         const float row_h = kListRowHeight;
         renderer.scissor(r);
         for (std::size_t i = static_cast<std::size_t>(widget.list_scroll);
@@ -1052,18 +1086,19 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         const float t = span > 0.0f
             ? std::max(0.0f, std::min(1.0f,
                 (widget.value - widget.min_value) / span)) : 0.0f;
+        const Color thumb_color = widget.pressed ? kThemeAccentBlue
+                                    : widget.hover ? kThemeBgLight
+                                                   : kThemeBgBorder;
         if (widget.vertical) {
             const float thumb_h = std::max(18.0f, r.h * widget.visible_ratio);
             const float y = r.y + (r.h - thumb_h) * t;
-            renderer.rectf_rounded(rect(r.x + 2.0f, y, r.w - 4.0f, thumb_h),
-                                   widget.hover || widget.pressed
-                                       ? kThemeBgLight : kThemeBgBorder, 1);
+            renderer.rectf(rect(r.x + 2.0f, y, r.w - 4.0f, thumb_h),
+                           thumb_color);
         } else {
             const float thumb_w = std::max(36.0f, r.w * widget.visible_ratio);
             const float x = r.x + (r.w - thumb_w) * t;
-            renderer.rectf_rounded(rect(x, r.y + 2.0f, thumb_w, r.h - 4.0f),
-                                   widget.hover || widget.pressed
-                                       ? kThemeBgLight : kThemeBgBorder, 1);
+            renderer.rectf(rect(x, r.y + 2.0f, thumb_w, r.h - 4.0f),
+                           thumb_color);
         }
         break;
     }
@@ -1071,16 +1106,6 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
 }
 
 void UI::draw(Renderer &renderer) const {
-    if (any_modal_popup() && screen_rect_.w > 0.0f && screen_rect_.h > 0.0f) {
-        renderer.rectf(screen_rect_, kThemeBackdrop);
-    }
-
-    for (const Popup &popup : popups_) {
-        if (popup.rect.w <= 0.0f || popup.rect.h <= 0.0f) continue;
-        soft_shadow(renderer, popup.rect);
-        renderer.rectf_rounded(popup.rect, kThemeDropdownBg, 2);
-    }
-
     std::vector<std::size_t> order;
     order.reserve(widgets_.size());
     for (std::size_t i = 0; i < widgets_.size(); ++i) order.push_back(i);
@@ -1092,9 +1117,30 @@ void UI::draw(Renderer &renderer) const {
         return wa.order < wb.order;
     });
 
+    /* Lower layers paint first so they cannot cover a popup's background. */
     for (std::size_t index : order) {
         const Widget &widget = widgets_[index];
-        if (!widget.visible) continue;
+        if (!widget.visible || widget.layer == UiLayer::Popup) continue;
+        draw_widget(renderer, widget);
+    }
+
+    if (any_modal_popup() && screen_rect_.w > 0.0f && screen_rect_.h > 0.0f) {
+        renderer.rectf(screen_rect_, kThemeBackdrop);
+    }
+
+    for (const Popup &popup : popups_) {
+        if (popup.rect.w <= 0.0f || popup.rect.h <= 0.0f) continue;
+        soft_shadow(renderer, popup.rect);
+        renderer.rectf(popup.rect, kThemeBgBorder);
+        renderer.rectf(rect(popup.rect.x + 1.0f, popup.rect.y + 1.0f,
+                            std::max(0.0f, popup.rect.w - 2.0f),
+                            std::max(0.0f, popup.rect.h - 2.0f)),
+                       kThemeDropdownBg);
+    }
+
+    for (std::size_t index : order) {
+        const Widget &widget = widgets_[index];
+        if (!widget.visible || widget.layer != UiLayer::Popup) continue;
         draw_widget(renderer, widget);
     }
 }

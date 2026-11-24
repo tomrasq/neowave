@@ -30,6 +30,7 @@ PHASE5_TEST_TARGET := phase5-tests
 PHASE6_TEST_TARGET := phase6-tests
 PHASE7_TEST_TARGET := phase7-tests
 PHASE8_TEST_TARGET := phase8-tests
+PHASE9_TEST_TARGET := phase9-tests
 
 COMMON_CPP_SOURCES := \
 	src/core/json.cpp \
@@ -55,6 +56,7 @@ EDITOR_SOURCES := \
 
 APP_CPP_SOURCES := \
 	src/main.cpp \
+	src/core/perf.cpp \
 	src/render/assets.cpp \
 	src/render/renderer.cpp \
 	src/render/fbo_cache.cpp \
@@ -98,11 +100,15 @@ PHASE8_TEST_OBJECTS := tests/phase8_tests.o \
 	src/render/assets.o src/render/renderer.o src/ui/layout.o src/ui/ui.o \
 	$(EDITOR_SOURCES:.cpp=.o) $(ENGINE_C_SOURCES:.c=.o) \
 	$(ENGINE_CPP_SOURCES:.cpp=.o) $(COMMON_OBJECTS)
+PHASE9_TEST_OBJECTS := tests/phase9_tests.o \
+	src/render/assets.o src/render/renderer.o src/ui/layout.o src/ui/ui.o \
+	$(EDITOR_SOURCES:.cpp=.o) $(ENGINE_C_SOURCES:.c=.o) \
+	$(ENGINE_CPP_SOURCES:.cpp=.o) $(COMMON_OBJECTS)
 
 ALL_OBJECTS := $(OBJECTS) tools/project_dump.o tests/phase1_tests.o \
 	tests/phase2_tests.o tests/phase3_tests.o tests/phase4_tests.o \
 	tests/phase5_tests.o tests/phase6_tests.o tests/phase7_tests.o \
-	tests/phase8_tests.o src/render/assets.o
+	tests/phase8_tests.o tests/phase9_tests.o src/render/assets.o
 DEPS := $(ALL_OBJECTS:.o=.d)
 DEPFLAGS := -MMD -MP
 
@@ -111,7 +117,7 @@ DEPFLAGS := -MMD -MP
 
 -include $(DEPS)
 
-all: $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET) $(PHASE5_TEST_TARGET) $(PHASE6_TEST_TARGET) $(PHASE7_TEST_TARGET) $(PHASE8_TEST_TARGET)
+all: $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET) $(PHASE5_TEST_TARGET) $(PHASE6_TEST_TARGET) $(PHASE7_TEST_TARGET) $(PHASE8_TEST_TARGET) $(PHASE9_TEST_TARGET)
 
 $(TARGET): $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) $(JACK_LIBS) $(LV2_LIBS)
@@ -143,6 +149,9 @@ $(PHASE7_TEST_TARGET): $(PHASE7_TEST_OBJECTS)
 $(PHASE8_TEST_TARGET): $(PHASE8_TEST_OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $(PHASE8_TEST_OBJECTS) -lGL $(JACK_LIBS) $(LV2_LIBS)
 
+$(PHASE9_TEST_TARGET): $(PHASE9_TEST_OBJECTS)
+	$(CXX) $(LDFLAGS) -o $@ $(PHASE9_TEST_OBJECTS) -lGL $(JACK_LIBS) $(LV2_LIBS)
+
 %.o: %.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 
@@ -152,7 +161,7 @@ $(PHASE8_TEST_TARGET): $(PHASE8_TEST_OBJECTS)
 run: $(TARGET)
 	./$(TARGET)
 
-test: $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET) $(PHASE5_TEST_TARGET) $(PHASE6_TEST_TARGET) $(PHASE7_TEST_TARGET) $(PHASE8_TEST_TARGET)
+test: $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET) $(PHASE5_TEST_TARGET) $(PHASE6_TEST_TARGET) $(PHASE7_TEST_TARGET) $(PHASE8_TEST_TARGET) $(PHASE9_TEST_TARGET)
 	./$(TEST_TARGET)
 	./$(PHASE2_TEST_TARGET)
 	./$(PHASE3_TEST_TARGET)
@@ -161,13 +170,16 @@ test: $(TEST_TARGET) $(PHASE2_TEST_TARGET) $(PHASE3_TEST_TARGET) $(PHASE4_TEST_T
 	./$(PHASE6_TEST_TARGET)
 	./$(PHASE7_TEST_TARGET)
 	./$(PHASE8_TEST_TARGET)
+	./$(PHASE9_TEST_TARGET)
 
 clean:
 	rm -f $(TARGET) $(DUMP_TARGET) $(TEST_TARGET) $(PHASE2_TEST_TARGET) \
 		$(PHASE3_TEST_TARGET) $(PHASE4_TEST_TARGET) $(PHASE5_TEST_TARGET) \
-		$(PHASE6_TEST_TARGET) $(PHASE7_TEST_TARGET) $(PHASE8_TEST_TARGET) $(OBJECTS) \
+		$(PHASE6_TEST_TARGET) $(PHASE7_TEST_TARGET) $(PHASE8_TEST_TARGET) \
+		$(PHASE9_TEST_TARGET) $(OBJECTS) \
 		$(COMMON_OBJECTS) $(ENGINE_C_SOURCES:.c=.o) \
 		$(ENGINE_CPP_SOURCES:.cpp=.o) $(EDITOR_SOURCES:.cpp=.o) \
 		tools/project_dump.o tests/phase1_tests.o tests/phase2_tests.o \
 		tests/phase3_tests.o tests/phase4_tests.o tests/phase5_tests.o \
-		tests/phase6_tests.o tests/phase7_tests.o tests/phase8_tests.o $(DEPS)
+		tests/phase6_tests.o tests/phase7_tests.o tests/phase8_tests.o \
+		tests/phase9_tests.o $(DEPS)
