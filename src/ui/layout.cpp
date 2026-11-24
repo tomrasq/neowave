@@ -56,14 +56,14 @@ TrackControlLayout track_control_layout(const Rect &headers, float row_y,
     TrackControlLayout result;
     if (headers.w < 150.0f) return result;
 
-    const float control_x = headers.x + 12.0f;
-    const float control_w = headers.w - 24.0f;
+    const float control_x = headers.x + kTrackSidebarInset;
+    const float control_w = headers.w - 2.0f * kTrackSidebarInset;
     const float visible_bottom = headers.y + headers.h;
     /* Anchor controls to the full strip, not to the visible remainder of a
      * partially clipped strip at the bottom of the viewport. */
     const float track_bottom = row_y + track_height;
 
-    const float pan_y = track_bottom - 52.0f;
+    const float pan_y = track_bottom - kTrackPanBottomOffset;
     result.show_pan = !collapsed && track_height >= 110.0f &&
                       pan_y >= headers.y &&
                       pan_y + kTrackControlSliderHeight <= visible_bottom;
@@ -72,7 +72,7 @@ TrackControlLayout track_control_layout(const Rect &headers, float row_y,
                           kTrackControlSliderHeight);
     }
 
-    const float vol_y = track_bottom - 30.0f;
+    const float vol_y = track_bottom - kTrackVolBottomOffset;
     const float min_height = collapsed ? 60.0f : 110.0f;
     result.show_vol = track_height >= min_height && vol_y >= headers.y &&
                       vol_y + kTrackControlSliderHeight <= visible_bottom;

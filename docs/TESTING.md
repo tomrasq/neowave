@@ -63,7 +63,7 @@ copy to include those fixtures.
 ```sh
 NW_OLD_PROJECTS=/home/tomrasq/dev/neowave.old make test
 NW_MIDI_TEST_PROJECT=/tmp/opencode/midi-test.nw ./phase4-tests
-NW_ASSET_DIR=/home/tomrasq/dev/neowave/assets ./neowave-poc
+NW_ASSET_DIR=/home/tomrasq/dev/neowave/assets ./neowave
 ```
 
 ## Application debug hooks
@@ -96,7 +96,7 @@ DISPLAY=:67 \
   NEOWAVE_TEST_HOVER=170,610 \
   NEOWAVE_SCREENSHOT=/tmp/opencode/midi-editor.ppm \
   NEOWAVE_SCREENSHOT_FRAME=3 \
-  timeout 8 ./neowave-poc </dev/null >/dev/null 2>&1
+  timeout 8 ./neowave </dev/null >/dev/null 2>&1
 ```
 
 The screenshot is 8-bit RGB PPM, top-down, with the same layout produced by the
@@ -138,9 +138,9 @@ scroll, zoom, or resize), `ui` (retained UI layout and draw), `midi_editor`, and
 
 ```sh
 NW_PROFILE=1 NW_PROFILE_LOG=/tmp/opencode/perf-baseline.log \
-  ./neowave-poc /path/to/project.nw
+  ./neowave /path/to/project.nw
 NW_PROFILE=1 NW_PROFILE_LOG=/tmp/opencode/perf-candidate.log \
-  ./neowave-poc /path/to/project.nw
+  ./neowave /path/to/project.nw
 
 python3 tools/compare_perf.py \
   /tmp/opencode/perf-baseline.log /tmp/opencode/perf-candidate.log \

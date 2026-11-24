@@ -77,6 +77,12 @@ constexpr float kSidebarWidth = 260.0f;
 constexpr float kFileBrowserWidth = 300.0f;
 constexpr float kBasePixelsPerSecond = 200.0f;
 constexpr float kMasterMeterWidth = 64.0f;
+constexpr float kTrackSidebarInset = 12.0f;
+constexpr float kTrackCollapseInset = 16.0f;
+constexpr float kTrackInputTopOffset = 44.0f;
+constexpr float kTrackSliderLabelGap = 8.0f;
+constexpr float kTrackPanBottomOffset = 56.0f;
+constexpr float kTrackVolBottomOffset = 34.0f;
 constexpr int kUiCornerRadius = 1;
 
 } // namespace nw
