@@ -1,3 +1,4 @@
+#include "audio/click_samples.h"
 #include "audio/protocol.h"
 #include "core/json.h"
 #include "io/project_io.h"
@@ -5,8 +6,10 @@
 #include "model/project.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <string>
@@ -77,6 +80,38 @@ double sample_sum(const std::vector<float> &samples) {
     double sum = 0.0;
     for (const float sample : samples) sum += sample;
     return sum;
+}
+
+void append_u16(std::string *out, std::uint16_t value) {
+    out->push_back(static_cast<char>(value & 0xff));
+    out->push_back(static_cast<char>((value >> 8) & 0xff));
+}
+
+void append_u32(std::string *out, std::uint32_t value) {
+    out->push_back(static_cast<char>(value & 0xff));
+    out->push_back(static_cast<char>((value >> 8) & 0xff));
+    out->push_back(static_cast<char>((value >> 16) & 0xff));
+    out->push_back(static_cast<char>((value >> 24) & 0xff));
+}
+
+void write_pcm24_wav(const fs::path &path,
+                     const std::vector<unsigned char> &bytes) {
+    std::string wav = "RIFF";
+    append_u32(&wav, static_cast<std::uint32_t>(36 + bytes.size()));
+    wav += "WAVEfmt ";
+    append_u32(&wav, 16);
+    append_u16(&wav, 1);
+    append_u16(&wav, 1);
+    append_u32(&wav, 48000);
+    append_u32(&wav, 48000 * 3);
+    append_u16(&wav, 3);
+    append_u16(&wav, 24);
+    wav += "data";
+    append_u32(&wav, static_cast<std::uint32_t>(bytes.size()));
+    wav.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+
+    std::ofstream file(path, std::ios::binary);
+    file.write(wav.data(), static_cast<std::streamsize>(wav.size()));
 }
 
 void collect_ids(const ProjectModel &project, std::set<StableId> *ids) {
@@ -290,6 +325,44 @@ void test_wav_roundtrip(TempDir &temp) {
     CHECK_NEAR(right[1], 0.25f, 1e-6);
 }
 
+void test_pcm24_decode_amplitude(TempDir &temp) {
+    const fs::path path = temp.path / "pcm24.wav";
+    /* Little-endian 24-bit PCM: +0.5, -0.5, ~+1, -1. */
+    const std::vector<unsigned char> bytes = {
+        0x00, 0x00, 0x40, 0x00, 0x00, 0xc0,
+        0xff, 0xff, 0x7f, 0x00, 0x00, 0x80,
+    };
+    write_pcm24_wav(path, bytes);
+
+    WavBuffer wav;
+    std::string error;
+    CHECK(read_wav_file(path.string(), &wav, &error));
+    CHECK(error.empty());
+    CHECK(wav.bits_per_sample == 24);
+    CHECK(wav.samples.size() == 4);
+    CHECK_NEAR(wav.samples[0], 0.5f, 1e-6);
+    CHECK_NEAR(wav.samples[1], -0.5f, 1e-6);
+    CHECK_NEAR(wav.samples[2], 8388607.0f / 8388608.0f, 1e-6);
+    CHECK_NEAR(wav.samples[3], -1.0f, 1e-6);
+}
+
+void test_metronome_click_resample(TempDir &temp) {
+    const fs::path path = temp.path / "click-src.wav";
+    /* Stereo 44.1 kHz asset; both channels carry the same level so downmix
+     * must preserve amplitude while resampling changes only the frame count. */
+    const std::vector<float> source(200, 0.5f);
+    CHECK(write_wav_float(path.string(), source, 2, 44100));
+
+    std::vector<float> click;
+    std::string error;
+    CHECK(load_metronome_click(path.string(), 48000, &click, &error));
+    CHECK(error.empty());
+    CHECK(click.size() == 109);
+    for (const float sample : click) {
+        CHECK_NEAR(sample, 0.5f, 1e-5);
+    }
+}
+
 void test_save_roundtrip(TempDir &temp) {
     ProjectModel original;
     std::string error;
@@ -348,6 +421,8 @@ int main() {
 
     TempDir temp;
     test_wav_roundtrip(temp);
+    test_pcm24_decode_amplitude(temp);
+    test_metronome_click_resample(temp);
     test_save_roundtrip(temp);
 
     CHECK(sizeof(NwAudioCommand) > 0);

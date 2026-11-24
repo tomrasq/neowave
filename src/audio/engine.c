@@ -19,6 +19,9 @@
 #define NW_AUDIO_CAPTURE_FRAMES 262144u
 #define NW_AUDIO_MAX_JACK_INPUTS 128u
 #define NW_AUDIO_JACK_PORT_NAME_LEN 256u
+#define NW_METRONOME_TIME_EPS 1e-9
+#define NW_METRONOME_MIX 0.5f
+#define NW_METRONOME_MAX_SAMPLE_SETS 8u
 
 typedef struct NwCaptureSlot {
     uint64_t track_id;
@@ -37,6 +40,17 @@ typedef struct NwTrackMixOverride {
     bool muted;
     bool solo;
 } NwTrackMixOverride;
+
+/* Immutable mono click buffers prepared by the UI thread. The audio thread
+ * publishes the active set and keeps replaced sets alive until engine teardown,
+ * so a JACK callback can never read a buffer that is being rewritten. */
+typedef struct NwMetronomeSamples {
+    float *tick;
+    float *tock;
+    uint32_t tick_frames;
+    uint32_t tock_frames;
+    uint32_t sample_rate;
+} NwMetronomeSamples;
 
 struct NwAudioEngine {
     _Atomic uintptr_t current_project;
@@ -78,6 +92,26 @@ struct NwAudioEngine {
     _Atomic int recording;
     NwCaptureSlot capture_slots[NW_AUDIO_MAX_TRACKS];
 
+    /* Peak accumulator. The audio thread keeps the largest clean-mix peak
+     * since the last UI poll so short transients cannot be missed between
+     * JACK blocks and video frames. The metronome is excluded. */
+    _Atomic float ui_peak_l;
+    _Atomic float ui_peak_r;
+
+    /* Metronome. The enabled flag is command-driven; sample publication is a
+     * single-slot mailbox so a rate change can be retried without overwriting
+     * an update the audio thread has not consumed yet. */
+    _Atomic int metronome_enabled;
+    _Atomic uintptr_t metronome_pending;
+    const NwMetronomeSamples *metronome_active;
+    NwMetronomeSamples *metronome_sets[NW_METRONOME_MAX_SAMPLE_SETS];
+    uint32_t metronome_set_count;
+    int64_t metronome_next_beat;
+    bool metronome_tick_active;
+    bool metronome_tock_active;
+    double metronome_tick_cursor;
+    double metronome_tock_cursor;
+
     NwMidiEventSink midi_sink;
     void *midi_user;
 
@@ -85,6 +119,10 @@ struct NwAudioEngine {
     float track_r[NW_AUDIO_MAX_RENDER_FRAMES];
     float preview_l[NW_AUDIO_MAX_RENDER_FRAMES];
     float preview_r[NW_AUDIO_MAX_RENDER_FRAMES];
+    float metronome_l[NW_AUDIO_MAX_RENDER_FRAMES];
+    float metronome_r[NW_AUDIO_MAX_RENDER_FRAMES];
+    float monitor_l[NW_AUDIO_MAX_RENDER_FRAMES];
+    float monitor_r[NW_AUDIO_MAX_RENDER_FRAMES];
     NwMidiBatch batch;
 
     float manual_left[NW_AUDIO_MAX_RENDER_FRAMES];
@@ -163,6 +201,182 @@ static void store_preview_frame(NwAudioEngine *engine, int tick) {
     atomic_store_explicit(&engine->preview_frame, frame, memory_order_relaxed);
 }
 
+static void free_metronome_samples(NwMetronomeSamples *samples) {
+    if (!samples) return;
+    free(samples->tick);
+    free(samples->tock);
+    free(samples);
+}
+
+/* Runs on the audio thread. Replaced sets are retained because the previous
+ * render may still be unwinding when a new sample set arrives. */
+static void install_pending_metronome_samples(NwAudioEngine *engine) {
+    const uintptr_t pending = atomic_exchange_explicit(
+        &engine->metronome_pending, 0, memory_order_acq_rel);
+    if (!pending) return;
+
+    const NwMetronomeSamples *next = (const NwMetronomeSamples *)(uintptr_t)pending;
+    const NwMetronomeSamples *previous = engine->metronome_active;
+    engine->metronome_active = next;
+    if (previous) {
+        if (engine->metronome_set_count < NW_METRONOME_MAX_SAMPLE_SETS) {
+            engine->metronome_sets[engine->metronome_set_count++] =
+                (NwMetronomeSamples *)previous;
+        } else {
+            /* This runs on the audio thread before rendering, so the previous
+             * set can no longer be read once the active pointer moves on. */
+            free_metronome_samples((NwMetronomeSamples *)previous);
+        }
+    }
+}
+
+static int metronome_beats_per_bar(const NwAudioEngine *engine,
+                                   const NwRtProject *project) {
+    int numerator = atomic_load_explicit(&engine->time_signature_numerator,
+                                         memory_order_relaxed);
+    if (numerator <= 0) numerator = project ? project->time_signature_numerator : 4;
+    return numerator > 0 ? numerator : 4;
+}
+
+static double metronome_seconds_per_beat(const NwAudioEngine *engine,
+                                         const NwRtProject *project) {
+    const double tempo = effective_tempo(engine, project);
+    if (tempo <= 0.0) return 0.5;
+
+    int denominator = atomic_load_explicit(&engine->time_signature_denominator,
+                                           memory_order_relaxed);
+    if (denominator <= 0) {
+        denominator = project ? project->time_signature_denominator : 4;
+    }
+    if (denominator <= 0) denominator = 4;
+
+    /* Tempo names the beat unit: quarter, eighth, etc. */
+    const double beat_unit = 4.0 / (double)denominator;
+    return 60.0 / tempo * beat_unit;
+}
+
+static void reset_metronome_voices(NwAudioEngine *engine) {
+    engine->metronome_tick_active = false;
+    engine->metronome_tock_active = false;
+    engine->metronome_tick_cursor = 0.0;
+    engine->metronome_tock_cursor = 0.0;
+}
+
+static void resync_metronome_at(NwAudioEngine *engine,
+                                const NwRtProject *project, int64_t frame) {
+    reset_metronome_voices(engine);
+    if (frame < 0) frame = 0;
+
+    const uint32_t rate = effective_rate(engine, project);
+    const double seconds_per_beat = metronome_seconds_per_beat(engine, project);
+    if (rate == 0 || seconds_per_beat <= 0.0) {
+        engine->metronome_next_beat = 0;
+        return;
+    }
+
+    const double beats = (double)frame / (double)rate / seconds_per_beat;
+    double next = floor(beats + NW_METRONOME_TIME_EPS);
+    if (beats > next + NW_METRONOME_TIME_EPS) next += 1.0;
+    engine->metronome_next_beat = (int64_t)next;
+}
+
+static void resync_metronome(NwAudioEngine *engine,
+                             const NwRtProject *project) {
+    resync_metronome_at(
+        engine, project,
+        (int64_t)atomic_load_explicit(&engine->transport_frame,
+                                      memory_order_relaxed));
+}
+
+static void trigger_metronome_click(NwAudioEngine *engine,
+                                    const NwRtProject *project, int64_t beat) {
+    reset_metronome_voices(engine);
+    const int beats_per_bar = metronome_beats_per_bar(engine, project);
+    const int in_bar = (int)(((beat % beats_per_bar) + beats_per_bar) %
+                             beats_per_bar);
+    if (in_bar == 0) {
+        engine->metronome_tock_active = true;
+    } else {
+        engine->metronome_tick_active = true;
+    }
+}
+
+static float metronome_sample_at(const float *samples, uint32_t frames,
+                                 double cursor) {
+    if (!samples || frames == 0 || cursor < 0.0) return 0.0f;
+    const uint32_t i0 = (uint32_t)cursor;
+    if (i0 >= frames) return 0.0f;
+    const uint32_t i1 = i0 + 1 < frames ? i0 + 1 : i0;
+    const float fraction = (float)(cursor - (double)i0);
+    return samples[i0] + (samples[i1] - samples[i0]) * fraction;
+}
+
+static void render_metronome_range(NwAudioEngine *engine,
+                                   const NwRtProject *project,
+                                   int64_t range_start, uint32_t frames,
+                                   uint32_t buffer_offset, float *metro_l,
+                                   float *metro_r) {
+    if (!atomic_load_explicit(&engine->metronome_enabled,
+                              memory_order_relaxed)) {
+        return;
+    }
+    const NwMetronomeSamples *samples = engine->metronome_active;
+    if (!samples || (!samples->tick_frames && !samples->tock_frames)) return;
+
+    const uint32_t rate = effective_rate(engine, project);
+    const double seconds_per_beat = metronome_seconds_per_beat(engine, project);
+    if (rate == 0 || seconds_per_beat <= 0.0) return;
+
+    /* Normally 1.0: the UI prepares samples at the effective host rate. If a
+     * JACK rate change arrives first, interpolate at the source rate so the
+     * click stays in tune until fresh buffers are published. */
+    const double step = samples->sample_rate > 0
+                            ? (double)samples->sample_rate / (double)rate
+                            : 1.0;
+
+    for (uint32_t f = 0; f < frames; ++f) {
+        const double now = (double)(range_start + (int64_t)f) / (double)rate;
+        int guard = 0;
+        while ((double)engine->metronome_next_beat * seconds_per_beat <=
+               now + NW_METRONOME_TIME_EPS) {
+            trigger_metronome_click(engine, project,
+                                    engine->metronome_next_beat);
+            ++engine->metronome_next_beat;
+            if (++guard >= 32) {
+                engine->metronome_next_beat =
+                    (int64_t)floor(now / seconds_per_beat +
+                                   NW_METRONOME_TIME_EPS) + 1;
+                break;
+            }
+        }
+
+        if (engine->metronome_tick_active) {
+            const float sample = metronome_sample_at(
+                samples->tick, samples->tick_frames,
+                engine->metronome_tick_cursor);
+            metro_l[buffer_offset + f] += sample * NW_METRONOME_MIX;
+            metro_r[buffer_offset + f] += sample * NW_METRONOME_MIX;
+            engine->metronome_tick_cursor += step;
+            if (engine->metronome_tick_cursor >= samples->tick_frames) {
+                engine->metronome_tick_active = false;
+                engine->metronome_tick_cursor = 0.0;
+            }
+        }
+        if (engine->metronome_tock_active) {
+            const float sample = metronome_sample_at(
+                samples->tock, samples->tock_frames,
+                engine->metronome_tock_cursor);
+            metro_l[buffer_offset + f] += sample * NW_METRONOME_MIX;
+            metro_r[buffer_offset + f] += sample * NW_METRONOME_MIX;
+            engine->metronome_tock_cursor += step;
+            if (engine->metronome_tock_cursor >= samples->tock_frames) {
+                engine->metronome_tock_active = false;
+                engine->metronome_tock_cursor = 0.0;
+            }
+        }
+    }
+}
+
 /* Capture slots are created/reused by nw_audio_prepare_capture() on the UI
  * thread before recording starts, so lookup during render never allocates. */
 static NwCaptureSlot *find_capture_slot(NwAudioEngine *engine,
@@ -222,6 +436,100 @@ static jack_port_t *track_input_port(const NwAudioEngine *engine,
     return NULL;
 }
 #endif
+
+/* The offline backend has no external sources, so it never mutes armed-track
+ * playback or adds an input monitor to the mix. */
+static bool track_has_live_input(const NwAudioEngine *engine, uint64_t track_id) {
+#ifdef NW_HAVE_JACK
+    return track_input_port(engine, track_id) != NULL;
+#else
+    (void)engine;
+    (void)track_id;
+    return false;
+#endif
+}
+
+static void apply_mix_override(const NwAudioEngine *engine,
+                               const NwRtTrack *track, float *volume,
+                               float *vol_l, float *vol_r, bool *muted,
+                               bool *solo);
+static float effective_master(const NwAudioEngine *engine,
+                              const NwRtProject *project);
+static bool any_solo_active(const NwAudioEngine *engine,
+                            const NwRtProject *project);
+
+/* Live input monitoring for armed tracks. This mirrors the original engine:
+ * the selected input is processed through the track FX chain, panned, and
+ * folded into the master bus even while the transport is stopped. */
+static void render_monitor_inputs(NwAudioEngine *engine,
+                                  const NwRtProject *project, uint32_t frames,
+                                  float *monitor_l, float *monitor_r) {
+    if (!monitor_l || !monitor_r) return;
+    memset(monitor_l, 0, sizeof(float) * frames);
+    memset(monitor_r, 0, sizeof(float) * frames);
+#ifdef NW_HAVE_JACK
+    if (!engine || !project || !engine->using_jack || frames == 0) return;
+
+    const bool any_solo = any_solo_active(engine, project);
+    for (uint32_t t = 0; t < project->track_count &&
+                         t < NW_AUDIO_MAX_TRACKS; ++t) {
+        const NwRtTrack *track = &project->tracks[t];
+        if (!track->record_armed) continue;
+
+        float volume = 1.0f;
+        float vol_l = 1.0f;
+        float vol_r = 1.0f;
+        bool muted = false;
+        bool solo = false;
+        apply_mix_override(engine, track, &volume, &vol_l, &vol_r,
+                           &muted, &solo);
+        if (muted || (any_solo && !solo)) continue;
+
+        jack_port_t *input = track_input_port(engine, track->id);
+        if (!input) continue;
+        const float *source = jack_port_get_buffer(input, (jack_nframes_t)frames);
+        if (!source) continue;
+
+        for (uint32_t f = 0; f < frames; ++f) {
+            engine->track_l[f] = source[f];
+            engine->track_r[f] = source[f];
+        }
+        if (track->fx.process) {
+            NwMidiBatch events;
+            nw_midi_batch_clear(&events);
+            track->fx.process(track->fx.runtime, engine->track_l,
+                              engine->track_r, frames, events.events,
+                              events.count);
+        }
+        for (uint32_t f = 0; f < frames; ++f) {
+            monitor_l[f] += engine->track_l[f] * volume * vol_l;
+            monitor_r[f] += engine->track_r[f] * volume * vol_r;
+        }
+    }
+
+    const float master = effective_master(engine, project);
+    for (uint32_t f = 0; f < frames; ++f) {
+        monitor_l[f] *= master;
+        monitor_r[f] *= master;
+    }
+#else
+    (void)engine;
+    (void)project;
+    (void)frames;
+#endif
+}
+
+/* Keep the largest peak between UI polls. A plain store could overwrite a
+ * brief clip with a quieter block before the meter thread ever sees it. */
+static void store_peak_max(_Atomic float *dst, float value) {
+    float current = atomic_load_explicit(dst, memory_order_relaxed);
+    while (current < value &&
+           !atomic_compare_exchange_weak_explicit(dst, &current, value,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+        /* compare_exchange refreshes current on failure. */
+    }
+}
 
 static void capture_audio(NwAudioEngine *engine, const NwRtProject *project,
                           const float *left, const float *right,
@@ -290,6 +598,8 @@ static NwTrackMixOverride *mix_override(NwAudioEngine *engine, uint64_t id) {
 }
 
 static void process_commands(NwAudioEngine *engine) {
+    install_pending_metronome_samples(engine);
+
     NwAudioCommand command;
     while (command_dequeue(engine, &command)) {
         if (command.sequence != 0) {
@@ -303,12 +613,14 @@ static void process_commands(NwAudioEngine *engine) {
                                   command.payload.transport.playing ? 1 : 0,
                                   memory_order_relaxed);
             engine->midi_reset_pending = true;
+            resync_metronome(engine, current_project(engine));
             break;
         case NW_AUDIO_CMD_RESET_TRANSPORT:
             atomic_store_explicit(&engine->transport_frame, 0,
                                   memory_order_relaxed);
             reset_held_voices(engine);
             engine->midi_reset_pending = true;
+            resync_metronome_at(engine, current_project(engine), 0);
             break;
         case NW_AUDIO_CMD_SET_TRANSPORT_TIME: {
             const double seconds = command.payload.transport.time > 0.0
@@ -322,6 +634,10 @@ static void process_commands(NwAudioEngine *engine) {
                 memory_order_relaxed);
             reset_held_voices(engine);
             engine->midi_reset_pending = true;
+            resync_metronome_at(
+                engine, current_project(engine),
+                (int64_t)atomic_load_explicit(&engine->transport_frame,
+                                              memory_order_relaxed));
             break;
         }
         case NW_AUDIO_CMD_SET_SAMPLE_RATE:
@@ -329,6 +645,7 @@ static void process_commands(NwAudioEngine *engine) {
                 atomic_store_explicit(&engine->sample_rate,
                                       command.payload.sample_rate.rate,
                                       memory_order_relaxed);
+                resync_metronome(engine, current_project(engine));
             }
             break;
         case NW_AUDIO_CMD_SET_TEMPO:
@@ -336,6 +653,7 @@ static void process_commands(NwAudioEngine *engine) {
                 atomic_store_explicit(&engine->tempo,
                                       command.payload.tempo.tempo,
                                       memory_order_relaxed);
+                resync_metronome(engine, current_project(engine));
             }
             break;
         case NW_AUDIO_CMD_SET_TIME_SIGNATURE:
@@ -351,6 +669,7 @@ static void process_commands(NwAudioEngine *engine) {
                     command.payload.time_signature.denominator,
                     memory_order_relaxed);
             }
+            resync_metronome(engine, current_project(engine));
             break;
         case NW_AUDIO_CMD_SET_TRACK_MIX: {
             NwTrackMixOverride *slot = mix_override(engine, command.target_id);
@@ -376,6 +695,7 @@ static void process_commands(NwAudioEngine *engine) {
             reset_held_voices(engine);
             nw_midi_held_reset(&engine->preview_held);
             engine->preview_panic_pending = true;
+            resync_metronome(engine, current_project(engine));
             break;
         case NW_AUDIO_CMD_SET_MIDI_PREVIEW:
             atomic_store_explicit(&engine->preview_active,
@@ -402,6 +722,12 @@ static void process_commands(NwAudioEngine *engine) {
             atomic_store_explicit(&engine->recording,
                                   command.payload.record.recording ? 1 : 0,
                                   memory_order_release);
+            break;
+        case NW_AUDIO_CMD_SET_METRONOME:
+            atomic_store_explicit(&engine->metronome_enabled,
+                                  command.payload.metronome.enabled ? 1 : 0,
+                                  memory_order_relaxed);
+            resync_metronome(engine, current_project(engine));
             break;
         case NW_AUDIO_CMD_PUBLISH_CLIP:
         case NW_AUDIO_CMD_REMOVE_CLIP:
@@ -573,6 +899,11 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
         apply_mix_override(engine, track, &volume, &vol_l, &vol_r,
                            &muted, &solo);
         if (muted || (any_solo && !solo)) continue;
+        /* Armed tracks with a live source are heard through the monitor path;
+         * playing their clips as well would double the signal. */
+        if (track->record_armed && track_has_live_input(engine, track->id)) {
+            continue;
+        }
 
         memset(engine->track_l, 0, sizeof(float) * frames);
         memset(engine->track_r, 0, sizeof(float) * frames);
@@ -840,10 +1171,18 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
     if (left && right && frames > 0) {
         memset(left, 0, sizeof(float) * frames);
         memset(right, 0, sizeof(float) * frames);
+        memset(engine->metronome_l, 0, sizeof(float) * frames);
+        memset(engine->metronome_r, 0, sizeof(float) * frames);
     }
 
     const bool preview_active =
         atomic_load_explicit(&engine->preview_active, memory_order_relaxed) != 0;
+    const bool monitoring =
+        !preview_active && project && left && right && frames > 0;
+    if (monitoring) {
+        render_monitor_inputs(engine, project, frames,
+                              engine->monitor_l, engine->monitor_r);
+    }
 
     /* Panic even while stopped: a flush/seek command must clear held notes in
      * the sink immediately instead of lingering until the next play. */
@@ -890,6 +1229,7 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
                 loop_right = seconds_to_frames(project->loop_right_seconds, rate);
                 if (position >= (uint64_t)loop_right) {
                     position = (uint64_t)loop_left;
+                    resync_metronome_at(engine, project, loop_left);
                     nw_midi_batch_clear(&engine->batch);
                     panic_and_dispatch(engine, done + event_offset);
                 }
@@ -901,14 +1241,19 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
             }
 
             if (segment > 0) {
-                render_range(engine, project, (int64_t)position, segment,
+                const int64_t segment_start = (int64_t)position;
+                render_range(engine, project, segment_start, segment,
                              done, event_offset, left, right);
+                render_metronome_range(engine, project, segment_start, segment,
+                                       done, engine->metronome_l,
+                                       engine->metronome_r);
                 position += segment;
                 done += segment;
             }
 
             if (wrapped) {
                 position = (uint64_t)loop_left;
+                resync_metronome_at(engine, project, loop_left);
                 nw_midi_batch_clear(&engine->batch);
                 const uint32_t local = done < frames ? done : frames - 1;
                 panic_and_dispatch(engine, local + event_offset);
@@ -919,7 +1264,20 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
                               memory_order_relaxed);
     }
 
-    if ((preview_active || playing) && project && left && right && frames > 0) {
+    if (monitoring) {
+        for (uint32_t f = 0; f < frames; ++f) {
+            left[f] += engine->monitor_l[f];
+            right[f] += engine->monitor_r[f];
+        }
+    }
+
+    /* Capture the clean mix; the metronome is a monitoring aid and must not be
+     * printed into armed track recordings. */
+    capture_audio(engine, project, left, right, frames);
+
+    /* Measure the audible mix before adding the metronome. The click must be
+     * heard, but it must not drive the master meter or clip indicators. */
+    if (left && right && frames > 0) {
         for (uint32_t f = 0; f < frames; ++f) {
             const float l = fabsf(left[f]);
             const float r = fabsf(right[f]);
@@ -927,8 +1285,15 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
             if (r > peak_r) peak_r = r;
         }
     }
+    store_peak_max(&engine->ui_peak_l, peak_l);
+    store_peak_max(&engine->ui_peak_r, peak_r);
 
-    capture_audio(engine, project, left, right, frames);
+    if (left && right && frames > 0) {
+        for (uint32_t f = 0; f < frames; ++f) {
+            left[f] += engine->metronome_l[f];
+            right[f] += engine->metronome_r[f];
+        }
+    }
 
     atomic_store_explicit(&engine->completed_generation, rendered_generation,
                           memory_order_release);
@@ -1011,6 +1376,13 @@ static NwAudioEngine *create_engine(bool allow_jack, bool warn_on_fallback) {
     atomic_init(&engine->preview_clip_id, 0);
     atomic_init(&engine->preview_frame, 0);
     atomic_init(&engine->recording, 0);
+    atomic_init(&engine->ui_peak_l, 0.0f);
+    atomic_init(&engine->ui_peak_r, 0.0f);
+    atomic_init(&engine->metronome_enabled, 0);
+    atomic_init(&engine->metronome_pending, 0);
+    engine->metronome_active = NULL;
+    engine->metronome_set_count = 0;
+    engine->metronome_next_beat = 0;
     engine->status_generation = 0;
 
 #ifdef NW_HAVE_JACK
@@ -1041,6 +1413,13 @@ void nw_audio_destroy(NwAudioEngine *engine) {
         jack_client_close(engine->jack_client);
     }
 #endif
+    const uintptr_t pending = atomic_exchange_explicit(
+        &engine->metronome_pending, 0, memory_order_acq_rel);
+    free_metronome_samples((NwMetronomeSamples *)(uintptr_t)pending);
+    free_metronome_samples((NwMetronomeSamples *)engine->metronome_active);
+    for (uint32_t i = 0; i < engine->metronome_set_count; ++i) {
+        free_metronome_samples(engine->metronome_sets[i]);
+    }
     for (uint32_t i = 0; i < NW_AUDIO_MAX_TRACKS; ++i) {
         free(engine->capture_slots[i].left);
         free(engine->capture_slots[i].right);
@@ -1125,6 +1504,68 @@ void nw_audio_set_midi_sink(NwAudioEngine *engine, NwMidiEventSink sink,
     if (!engine) return;
     engine->midi_sink = sink;
     engine->midi_user = user;
+}
+
+bool nw_audio_set_metronome_samples(NwAudioEngine *engine,
+                                    const float *tick, uint32_t tick_frames,
+                                    const float *tock, uint32_t tock_frames,
+                                    uint32_t sample_rate) {
+    if (!engine || sample_rate == 0 ||
+        (!tick && tick_frames != 0) || (!tock && tock_frames != 0)) {
+        return false;
+    }
+    if (atomic_load_explicit(&engine->metronome_pending,
+                             memory_order_acquire) != 0) {
+        return false;
+    }
+
+    NwMetronomeSamples *samples =
+        (NwMetronomeSamples *)calloc(1, sizeof(*samples));
+    if (!samples) return false;
+    if (tick_frames) {
+        samples->tick =
+            (float *)malloc((size_t)tick_frames * sizeof(float));
+        if (!samples->tick) {
+            free_metronome_samples(samples);
+            return false;
+        }
+        memcpy(samples->tick, tick, (size_t)tick_frames * sizeof(float));
+    }
+    if (tock_frames) {
+        samples->tock =
+            (float *)malloc((size_t)tock_frames * sizeof(float));
+        if (!samples->tock) {
+            free_metronome_samples(samples);
+            return false;
+        }
+        memcpy(samples->tock, tock, (size_t)tock_frames * sizeof(float));
+    }
+    samples->tick_frames = tick_frames;
+    samples->tock_frames = tock_frames;
+    samples->sample_rate = sample_rate;
+
+    uintptr_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &engine->metronome_pending, &expected, (uintptr_t)samples,
+            memory_order_release, memory_order_relaxed)) {
+        free_metronome_samples(samples);
+        return false;
+    }
+    return true;
+}
+
+void nw_audio_set_metronome(NwAudioEngine *engine, bool enabled) {
+    if (!engine) return;
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_SET_METRONOME;
+    command.payload.metronome.enabled = enabled;
+    nw_audio_enqueue_command(engine, &command);
+}
+
+bool nw_audio_metronome(const NwAudioEngine *engine) {
+    if (!engine) return false;
+    return atomic_load_explicit(&engine->metronome_enabled,
+                                memory_order_relaxed) != 0;
 }
 
 void nw_audio_set_playing(NwAudioEngine *engine, int playing) {
@@ -1434,12 +1875,19 @@ double nw_audio_time(const NwAudioEngine *engine) {
 }
 
 void nw_audio_meters(const NwAudioEngine *engine, float *left, float *right) {
-    NwAudioSnapshot snapshot;
-    if (!nw_audio_snapshot(engine, &snapshot)) {
+    if (!engine) {
         if (left) *left = 0.0f;
         if (right) *right = 0.0f;
         return;
     }
-    if (left) *left = snapshot.meter_l;
-    if (right) *right = snapshot.meter_r;
+    /* Consume the accumulated peak. Reading only the latest snapshot can miss
+     * a short transient in the blocks between two UI frames. */
+    if (left) {
+        *left = atomic_exchange_explicit(&engine->ui_peak_l, 0.0f,
+                                         memory_order_relaxed);
+    }
+    if (right) {
+        *right = atomic_exchange_explicit(&engine->ui_peak_r, 0.0f,
+                                          memory_order_relaxed);
+    }
 }

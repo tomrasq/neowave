@@ -19,6 +19,12 @@ inline const Color kThemeBgLight       = c255(223, 228, 240);
 inline const Color kThemeBgMedium      = c255(162, 169, 190);
 inline const Color kThemeBgBorder      = c255(142, 149, 170);
 inline const Color kThemeBgDark        = c255(54, 60, 80, 235);
+/* Meter column panel and trough. The panel is a little lighter and more
+ * translucent; the trough stays just dark enough to separate the two. */
+inline const Color kThemeMeterPanel    = c255(113, 124, 158, 163);
+inline const Color kThemeMeterTrough   = c255(54, 60, 80, 255);
+inline const Color kThemeMeterClipIdle = c255(54, 60, 80, 255);
+inline const Color kThemeMeterText     = c255(18, 20, 30);
 
 inline const Color kThemeText          = c255(30, 33, 46);
 inline const Color kThemeTextDim       = c255(96, 102, 122);
@@ -70,7 +76,7 @@ constexpr float kHScrollbarMargin = 4.0f;
 constexpr float kSidebarWidth = 260.0f;
 constexpr float kFileBrowserWidth = 300.0f;
 constexpr float kBasePixelsPerSecond = 200.0f;
-constexpr float kMasterMeterWidth = 48.0f;
+constexpr float kMasterMeterWidth = 64.0f;
 constexpr int kUiCornerRadius = 1;
 
 } // namespace nw

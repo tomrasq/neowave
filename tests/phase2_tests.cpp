@@ -4,6 +4,7 @@
 #include "io/project_io.h"
 #include "model/project.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -334,6 +335,187 @@ void test_paused_flush_dispatches_panic() {
     nw_audio_destroy(engine);
 }
 
+void test_metronome_scheduling_and_mix() {
+    const uint32_t rate = 48000;
+    NwAudioEngine *engine = nw_audio_create_offline();
+    CHECK(engine != nullptr);
+
+    std::vector<float> tick(64, 0.25f);
+    std::vector<float> tock(64, 0.5f);
+    CHECK(nw_audio_set_metronome_samples(engine, tick.data(),
+                                         static_cast<uint32_t>(tick.size()),
+                                         tock.data(),
+                                         static_cast<uint32_t>(tock.size()),
+                                         rate));
+    /* A second publication before the audio thread consumed the first must be
+     * rejected rather than replacing the pending buffers underneath it. */
+    CHECK(!nw_audio_set_metronome_samples(engine, tick.data(),
+                                          static_cast<uint32_t>(tick.size()),
+                                          tock.data(),
+                                          static_cast<uint32_t>(tock.size()),
+                                          rate));
+
+    NwRtProject project{};
+    project.generation = 1;
+    project.sample_rate = rate;
+    project.tempo = 120.0;
+    project.time_signature_numerator = 4;
+    project.time_signature_denominator = 4;
+    project.master_volume = 1.0f;
+    CHECK(nw_audio_publish_project_snapshot(engine, &project));
+
+    nw_audio_set_metronome(engine, true);
+    nw_audio_set_playing(engine, 1);
+
+    const std::size_t frames = 50000;
+    std::vector<float> left(frames, 0.0f);
+    std::vector<float> right(frames, 0.0f);
+    nw_audio_render(engine, left.data(), right.data(),
+                    static_cast<uint32_t>(frames));
+
+    CHECK(nw_audio_metronome(engine));
+    int onsets = 0;
+    float downbeat_peak = 0.0f;
+    float tick_peak = 0.0f;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const bool active = left[i] != 0.0f;
+        if (active && (i == 0 || left[i - 1] == 0.0f)) ++onsets;
+        if (i < tock.size()) downbeat_peak = std::max(downbeat_peak, left[i]);
+        if (i >= 24000 && i < 24000 + tick.size()) {
+            tick_peak = std::max(tick_peak, left[i]);
+        }
+    }
+    CHECK(onsets == 3);
+    /* Beat 0 is the bar downbeat (tock); beat 1 is a regular tick. */
+    CHECK_NEAR(downbeat_peak, 0.25f, 1e-6);
+    CHECK_NEAR(tick_peak, 0.125f, 1e-6);
+    CHECK_NEAR(left[0], right[0], 1e-9);
+    CHECK_NEAR(left[24000], right[24000], 1e-9);
+
+    nw_audio_set_metronome(engine, false);
+    std::fill(left.begin(), left.end(), 0.0f);
+    std::fill(right.begin(), right.end(), 0.0f);
+    nw_audio_render(engine, left.data(), right.data(),
+                    static_cast<uint32_t>(frames));
+    for (std::size_t i = 0; i < 64; ++i) CHECK_NEAR(left[i], 0.0f, 1e-9);
+
+    /* 4/2 at 120 BPM is one beat per second: beats at 0, 48000, 96000.
+     * Use a longer buffer so all three beats are inside the render. */
+    project.time_signature_denominator = 2;
+    CHECK(nw_audio_publish_project_snapshot(engine, &project));
+    nw_audio_reset(engine);
+    nw_audio_set_metronome(engine, true);
+
+    const std::size_t long_frames = 150000;
+    std::vector<float> long_left(long_frames, 0.0f);
+    std::vector<float> long_right(long_frames, 0.0f);
+    nw_audio_render(engine, long_left.data(), long_right.data(),
+                    static_cast<uint32_t>(long_frames));
+    CHECK(long_left[0] != 0.0f);
+    CHECK(long_left[24000] == 0.0f);
+    CHECK_NEAR(long_left[48000], 0.125f, 1e-6);
+    CHECK_NEAR(long_left[96000], 0.125f, 1e-6);
+    CHECK_NEAR(long_left[0], long_right[0], 1e-9);
+
+    nw_audio_destroy(engine);
+}
+
+void test_metronome_excluded_from_meters() {
+    const uint32_t rate = 48000;
+    NwAudioEngine *engine = nw_audio_create_offline();
+    CHECK(engine != nullptr);
+    if (!engine) return;
+
+    std::vector<float> tick(64, 0.5f);
+    std::vector<float> tock(64, 0.75f);
+    CHECK(nw_audio_set_metronome_samples(engine, tick.data(),
+                                         static_cast<uint32_t>(tick.size()),
+                                         tock.data(),
+                                         static_cast<uint32_t>(tock.size()),
+                                         rate));
+
+    NwRtProject project{};
+    project.generation = 1;
+    project.sample_rate = rate;
+    project.tempo = 120.0;
+    project.time_signature_numerator = 4;
+    project.time_signature_denominator = 4;
+    project.master_volume = 1.0f;
+    CHECK(nw_audio_publish_project_snapshot(engine, &project));
+
+    nw_audio_set_metronome(engine, true);
+    nw_audio_set_playing(engine, 1);
+
+    const std::size_t frames = 50000;
+    std::vector<float> left(frames, 0.0f);
+    std::vector<float> right(frames, 0.0f);
+    nw_audio_render(engine, left.data(), right.data(),
+                    static_cast<uint32_t>(frames));
+    CHECK(left[0] > 0.0f);
+
+    float meter_l = -1.0f;
+    float meter_r = -1.0f;
+    nw_audio_meters(engine, &meter_l, &meter_r);
+    CHECK_NEAR(meter_l, 0.0f, 1e-6f);
+    CHECK_NEAR(meter_r, 0.0f, 1e-6f);
+
+    NwAudioSnapshot snapshot{};
+    CHECK(nw_audio_snapshot(engine, &snapshot));
+    CHECK_NEAR(snapshot.meter_l, 0.0f, 1e-6f);
+    CHECK_NEAR(snapshot.meter_r, 0.0f, 1e-6f);
+
+    nw_audio_destroy(engine);
+}
+
+void test_meter_peak_accumulation() {
+    NwAudioEngine *engine = nw_audio_create_offline();
+    CHECK(engine != nullptr);
+    if (!engine) return;
+
+    nw_audio_set_sample_rate(engine, 48000);
+    AudioBridge bridge(engine);
+    ProjectModel project = basic_project();
+    ClipModel clip = make_audio_clip(&project, 600, 0.0f);
+    clip.audio_left.resize(600);
+    for (std::size_t i = 0; i < clip.audio_left.size(); ++i) {
+        clip.audio_left[i] = i < 200 ? 0.2f : (i < 300 ? 0.9f : 0.1f);
+    }
+    project.tracks[0].clips.push_back(clip);
+    CHECK(bridge.publish(project));
+
+    NwAudioCommand command = make_command(NW_AUDIO_CMD_SET_PLAYING, 60000);
+    command.payload.transport.playing = true;
+    CHECK(nw_audio_enqueue_command(engine, &command));
+
+    std::vector<float> left(200, 0.0f);
+    std::vector<float> right(200, 0.0f);
+    nw_audio_render(engine, left.data(), right.data(), 200);
+    left.assign(100, 0.0f);
+    right.assign(100, 0.0f);
+    nw_audio_render(engine, left.data(), right.data(), 100);
+    nw_audio_render(engine, left.data(), right.data(), 100);
+
+    /* The largest peak across all three blocks survives until the UI consumes
+     * it; the snapshot still reports only the most recent block. */
+    float meter_l = 0.0f;
+    float meter_r = 0.0f;
+    nw_audio_meters(engine, &meter_l, &meter_r);
+    CHECK_NEAR(meter_l, 0.9f, 1e-5f);
+    CHECK_NEAR(meter_r, 0.9f, 1e-5f);
+
+    nw_audio_meters(engine, &meter_l, &meter_r);
+    CHECK_NEAR(meter_l, 0.0f, 1e-6f);
+    CHECK_NEAR(meter_r, 0.0f, 1e-6f);
+
+    NwAudioSnapshot snapshot{};
+    CHECK(nw_audio_snapshot(engine, &snapshot));
+    CHECK_NEAR(snapshot.meter_l, 0.1f, 1e-5f);
+    CHECK_NEAR(snapshot.meter_r, 0.1f, 1e-5f);
+
+    bridge.detach();
+    nw_audio_destroy(engine);
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +525,9 @@ int main() {
     test_midi_events();
     test_loaded_project_publish();
     test_paused_flush_dispatches_panic();
+    test_metronome_scheduling_and_mix();
+    test_metronome_excluded_from_meters();
+    test_meter_peak_accumulation();
 
     std::cout << "phase2 checks: " << g_checks << ", failures: " << g_failures
               << '\n';

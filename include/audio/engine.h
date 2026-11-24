@@ -48,6 +48,16 @@ bool nw_audio_snapshot(const NwAudioEngine *engine, NwAudioSnapshot *out);
 void nw_audio_set_midi_sink(NwAudioEngine *engine, NwMidiEventSink sink,
                             void *user);
 
+/* Metronome. Samples are mono PCM prepared for `sample_rate`; the engine copies
+ * them into its own audio-thread-owned storage. `sample_rate` is retained so a
+ * brief rate change can be interpolated until the UI supplies new samples. */
+bool nw_audio_set_metronome_samples(NwAudioEngine *engine,
+                                    const float *tick, uint32_t tick_frames,
+                                    const float *tock, uint32_t tock_frames,
+                                    uint32_t sample_rate);
+void nw_audio_set_metronome(NwAudioEngine *engine, bool enabled);
+bool nw_audio_metronome(const NwAudioEngine *engine);
+
 /* Renders exactly `frames` stereo frames. JACK calls this from its callback;
  * tests can call it directly on an offline engine. */
 void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
@@ -94,6 +104,8 @@ bool nw_audio_set_track_input(NwAudioEngine *engine, uint64_t track_id,
 
 void nw_audio_update(NwAudioEngine *engine, double dt);
 double nw_audio_time(const NwAudioEngine *engine);
+/* Returns the largest clean-mix peak since the previous call and resets the
+ * accumulator. The metronome is intentionally excluded. */
 void nw_audio_meters(const NwAudioEngine *engine, float *left, float *right);
 
 #ifdef __cplusplus

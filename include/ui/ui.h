@@ -140,6 +140,9 @@ struct Widget {
     int activation = 0;
 
     std::vector<std::string> items;
+    /* Optional per-row icons. Empty means plain text; otherwise the vector
+     * must match items so list rows can render file/folder glyphs. */
+    std::vector<IconId> item_icons;
     int selected_item = -1;
     bool vertical = false;
     float scroll_min = 0.0f;
@@ -189,8 +192,13 @@ public:
                     float step_value = 0.0f);
     Widget &text_field(const char *id, const char *initial, Rect r,
                        std::function<void(Widget &)> on_change = {});
+    Widget &text_field(const char *id, const char *initial, Rect r, FontId font,
+                       std::function<void(Widget &)> on_change = {});
     Widget &list(const char *id, const std::vector<std::string> &items,
                  int selected, Rect r,
+                 std::function<void(Widget &)> on_change = {});
+    Widget &list(const char *id, const std::vector<std::string> &items,
+                 const std::vector<IconId> &icons, int selected, Rect r,
                  std::function<void(Widget &)> on_change = {});
     Widget &menu(const char *id, const char *label, Rect r,
                  const char *popup_id,
@@ -210,6 +218,8 @@ public:
     void set_text(const char *id, const std::string &text);
     void set_list_scroll(const char *id, int scroll);
     int list_scroll(const char *id) const;
+    /* Returns the visible/scrolled list row under a point, or -1. */
+    int list_row_at(const char *id, float x, float y) const;
     void set_radio_selected(const char *group, int selected);
     int radio_selected(const char *group) const;
 
@@ -240,6 +250,8 @@ public:
 
     void focus(const char *id);
     const char *focused_id() const;
+    /* Topmost hittable widget under this frame's pointer, or nullptr. */
+    const Widget *hovered_widget() const;
     bool dragging(const char *id) const;
     bool ui_dirty() const { return any_changed_; }
 

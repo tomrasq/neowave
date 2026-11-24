@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "audio/click_samples.h"
 #include "audio/engine.h"
 #include "audio/fx_runtime.h"
 #include "audio/project_bridge.h"
@@ -105,11 +106,6 @@ struct FxUiState {
     bool open = false;
     bool master = false;
     StableId track = kInvalidStableId;
-    bool path_popup = false;
-    StableId path_track = kInvalidStableId;
-    bool path_master = false;
-    int path_index = -1;
-    std::string path_buffer;
     int plugin_scroll = 0;
     /* Legacy panels scroll their contents in pixels, not widget rows. */
     float param_scroll_px = 0.0f;
@@ -158,6 +154,7 @@ struct App {
     double last_time = 0.0;
     unsigned long frame = 0;
     bool prev_mouse_down = false;
+    bool ui_click_consumed = false;
     bool static_dirty = true;
 
     /* Display clock: extrapolate between audio snapshot publications so the
@@ -197,6 +194,10 @@ struct App {
     MidiUiState midi_ui;
     std::vector<FxPluginDesc> plugins;
     bool metronome = true;
+    std::string tempo_text;
+    bool tempo_editing = false;
+    bool tempo_was_focused = false;
+    uint32_t metronome_sample_rate = 0;
     std::string status;
     double status_until = 0.0;
     StableId delete_track_id = kInvalidStableId;
@@ -432,6 +433,33 @@ void publish_fx_edit(App &app) {
 void set_status(App &app, const std::string &message) {
     app.status = message;
     app.status_until = glfwGetTime() + 4.0;
+}
+
+std::string format_tempo(double tempo) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.3f", tempo);
+    return buffer;
+}
+
+void sync_metronome_samples(App &app) {
+    const uint32_t rate = nw_audio_sample_rate(app.audio);
+    if (rate == 0 || rate == app.metronome_sample_rate) return;
+
+    std::vector<float> tick;
+    std::vector<float> tock;
+    std::string error;
+    if (!load_metronome_click(asset_path("tick.wav"), rate, &tick, &error) ||
+        !load_metronome_click(asset_path("tock.wav"), rate, &tock, &error)) {
+        return;
+    }
+    if (!nw_audio_set_metronome_samples(app.audio, tick.data(),
+                                        static_cast<uint32_t>(tick.size()),
+                                        tock.data(),
+                                        static_cast<uint32_t>(tock.size()),
+                                        rate)) {
+        return;
+    }
+    app.metronome_sample_rate = rate;
 }
 
 bool frame_mouse_position(GLFWwindow *window, const App &app, float *out_x,
@@ -779,7 +807,6 @@ void republish_after_load(App &app) {
     app.overlay.selection_rect = rect(0.0f, 0.0f, 0.0f, 0.0f);
     app.files.status.clear();
     app.fx.open = false;
-    app.fx.path_popup = false;
     refresh_recent_projects(app);
 }
 
@@ -894,6 +921,9 @@ void delete_track_now(App &app, StableId track_id) {
 void refresh_file_entries(App &app) {
     FileBrowserState &fb = app.files;
     fb.entries.clear();
+    fb.selected.clear();
+    fb.last_click_time = 0.0;
+    fb.last_click_path.clear();
     fb.status.clear();
     std::error_code ec;
     for (const auto &entry : fs::directory_iterator(fb.path, ec)) {
@@ -931,6 +961,8 @@ void toggle_file_browser(App &app, bool chooser = false,
             fb.path = fs::current_path().string();
         }
         fb.selected.clear();
+        fb.last_click_time = 0.0;
+        fb.last_click_path.clear();
         fb.focus_path_pending = true;
         refresh_file_entries(app);
     }
@@ -946,6 +978,8 @@ void open_file_browser_chooser(App &app, bool master, StableId track_id,
     fb.chooser_fx_index = fx_index;
     if (fb.path.empty()) fb.path = fs::current_path().string();
     fb.selected.clear();
+    fb.last_click_time = 0.0;
+    fb.last_click_path.clear();
     fb.focus_path_pending = true;
     refresh_file_entries(app);
 }
@@ -1035,6 +1069,37 @@ void activate_file_entry(App &app, const FileEntry &entry) {
     }
     fb.status = "Inserted " + entry.name;
     set_status(app, fb.status);
+}
+
+/* Double-click activation runs on the left-button press event rather than on
+ * UI release. Polled press/release edges can collapse into one frame, which
+ * makes a quick double-click look like a single click. */
+void handle_file_browser_press(App &app, float x, float y, double now) {
+    if (!app.files.open) return;
+    if (point_in(app.layout.file_browser, x, y)) {
+        app.ui_click_consumed = true;
+    }
+    if (app.midi && app.midi->is_open()) return;
+
+    const int row = app.ui.list_row_at("file.browser.list", x, y);
+    if (row < 0 || static_cast<std::size_t>(row) >= app.files.entries.size()) {
+        return;
+    }
+    const FileEntry entry =
+        app.files.entries[static_cast<std::size_t>(row)];
+    const bool again =
+        app.files.last_click_path == entry.path &&
+        now - app.files.last_click_time <= 0.4;
+
+    app.files.selected = entry.path;
+    if (again) {
+        app.files.last_click_time = 0.0;
+        app.files.last_click_path.clear();
+        activate_file_entry(app, entry);
+        return;
+    }
+    app.files.last_click_time = now;
+    app.files.last_click_path = entry.path;
 }
 
 void load_fx_plugins(App &app) {
@@ -1180,28 +1245,6 @@ FxEntry *selected_fx(App &app) {
     return &(*chain)[static_cast<std::size_t>(index)];
 }
 
-void open_fx_path_popup(App &app, bool master, StableId track_id, int index) {
-    std::vector<FxEntry> *chain = fx_chain_for(app, master, track_id);
-    if (!chain || index < 0 || index >= static_cast<int>(chain->size())) return;
-    app.fx.path_popup = true;
-    app.fx.path_master = master;
-    app.fx.path_track = track_id;
-    app.fx.path_index = index;
-    app.fx.path_buffer = (*chain)[static_cast<std::size_t>(index)].atom_path;
-    app.ui.open_popup(
-        "fx.path.popup",
-        rect(static_cast<float>(app.fb_width) * 0.5f - 220.0f,
-             static_cast<float>(app.fb_height) * 0.5f - 70.0f, 440.0f, 140.0f),
-        true);
-}
-
-void apply_fx_path_popup(App &app) {
-    set_fx_path_value(app, app.fx.path_track, app.fx.path_master,
-                      app.fx.path_index, app.fx.path_buffer);
-    app.fx.path_popup = false;
-    app.ui.close_popup("fx.path.popup");
-}
-
 void set_fx_port(App &app, FxEntry *fx, const FxControlDesc &control,
                  float value) {
     if (!fx) return;
@@ -1319,15 +1362,29 @@ void mouse_button_callback(GLFWwindow *window, int button, int action,
                            int mods) {
     (void)mods;
     App *app = app_from_window(window);
-    if (!app || button != GLFW_MOUSE_BUTTON_RIGHT ||
-        action != GLFW_PRESS) {
+    if (!app) return;
+
+    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+        float x = 0.0f;
+        float y = 0.0f;
+        if (frame_mouse_position(window, *app, &x, &y)) {
+            handle_file_browser_press(*app, x, y, glfwGetTime());
+        }
         return;
     }
+
+    if (button != GLFW_MOUSE_BUTTON_RIGHT || action != GLFW_PRESS) return;
     if (app->midi && app->midi->is_open()) return;
 
     float x = 0.0f;
     float y = 0.0f;
     if (!frame_mouse_position(window, *app, &x, &y)) return;
+    const Widget *hovered = app->ui.hovered_widget();
+    if (app->ui.any_popup_open() ||
+        (hovered && point_in(hovered->rect, x, y)) ||
+        (app->files.open && point_in(app->layout.file_browser, x, y))) {
+        return;
+    }
     if (!point_in(app->layout.arrange, x, y) ||
         track_at_y(*app, y, false) < 0) {
         app->ui.close_popup("midi.context");
@@ -1420,6 +1477,22 @@ Rect normalized_rect(float x0, float y0, float x1, float y1) {
                 std::fabs(x1 - x0), std::fabs(y1 - y0));
 }
 
+/* Legacy sidebar click keeps clip selection when the same track is clicked
+ * again; a plain arrangement click clears clips but keeps the track. */
+void set_primary_track(App &app, StableId track_id,
+                       bool clear_clips_when_same) {
+    EditorSelection &selection = app.editor->selection();
+    const bool same = selection.primary_track_id == track_id;
+    if (same && !clear_clips_when_same) return;
+    if (same && selection.primary_clip_id == kInvalidStableId &&
+        selection.clip_ids.empty()) {
+        return;
+    }
+    app.editor->clear_selection();
+    selection.primary_track_id = track_id;
+    app.static_dirty = true;
+}
+
 void finish_rubber_band(App &app) {
     if (!app.rubber_band_pressed) return;
     const bool dragged = app.rubber_band_dragging;
@@ -1430,8 +1503,11 @@ void finish_rubber_band(App &app) {
 
     if (!dragged) {
         if (!additive) {
-            app.editor->clear_selection();
-            app.static_dirty = true;
+            const int track_index = track_at_y(app, app.rubber_start_y, false);
+            if (track_index >= 0) {
+                set_primary_track(app, app.arrangement.track_id(track_index),
+                                  true);
+            }
         }
         return;
     }
@@ -2292,23 +2368,46 @@ void declare_ui(App &app) {
                        metronome_x, small, kControlIcon, app.metronome,
                        kThemeAccent, [&app](Widget &) {
                            app.metronome = !app.metronome;
+                           nw_audio_set_metronome(app.audio, app.metronome);
                        });
 
-    char tempo_buf[32];
-    std::snprintf(tempo_buf, sizeof(tempo_buf), "%.3f", app.project.tempo);
-    ui.text_field("transport.tempo", tempo_buf,
-                  rect(tempo_x, button_y, 90.0f, button_h),
-                  [&app](Widget &widget) {
-                      if (widget.activation != 1) return;
-                      const double tempo = std::strtod(widget.text.c_str(), nullptr);
-                      if (tempo > 0.0) {
-                          apply_edit_flags(app, app.editor->set_tempo(tempo));
-                      }
-                  });
-    if (Widget *widget = ui.find("transport.tempo")) {
-        widget->medium_bg = true;
-        widget->center_text = true;
+    const Widget *previous_tempo = ui.find("transport.tempo");
+    const bool tempo_focused = previous_tempo && previous_tempo->focused;
+    if (!tempo_focused) {
+        app.tempo_text = format_tempo(app.project.tempo);
+        app.tempo_editing = false;
+    } else if (!app.tempo_was_focused && !app.tempo_editing) {
+        /* The original cleared the tempo box on focus gain. Doing it here,
+         * before the field is redeclared, keeps the first typed character. */
+        app.tempo_text.clear();
+        app.tempo_editing = true;
     }
+    app.tempo_was_focused = tempo_focused;
+    if (!app.tempo_editing && app.tempo_text.empty()) {
+        app.tempo_text = format_tempo(app.project.tempo);
+    }
+
+    Widget &tempo_widget = ui.text_field(
+        "transport.tempo", app.tempo_text.c_str(),
+        rect(tempo_x, button_y, 90.0f, button_h), FontId::Medium,
+        [&app](Widget &widget) {
+            if (widget.activation == 1) {
+                const double tempo =
+                    std::strtod(app.tempo_text.c_str(), nullptr);
+                if (tempo > 0.0) {
+                    apply_edit_flags(app, app.editor->set_tempo(tempo));
+                }
+                app.tempo_text = format_tempo(app.project.tempo);
+                app.tempo_editing = false;
+                widget.text = app.tempo_text;
+                widget.cursor = widget.text.size();
+                widget.activation = 0;
+                return;
+            }
+            app.tempo_text = widget.text;
+        });
+    tempo_widget.medium_bg = true;
+    tempo_widget.center_text = true;
 
     add_transport_icon("files.toggle", IconId::Files,
                        toolbar.w - 50.0f, 40.0f, kStandardIcon,
@@ -2479,7 +2578,9 @@ void declare_ui(App &app) {
     }
 
     if (app.files.open) {
-        ui.begin_layer(UiLayer::Sidebar);
+        /* A chooser is opened from a modal FX popup, so it has to live in the
+         * popup layer to stay above that popup's backdrop and remain clickable. */
+        ui.begin_layer(app.files.chooser ? UiLayer::Popup : UiLayer::Sidebar);
         const Rect panel = app.layout.file_browser;
         Widget &background = ui.button("file.browser.bg", "", panel);
         background.enabled = false;
@@ -2512,34 +2613,25 @@ void declare_ui(App &app) {
                        });
 
         std::vector<std::string> names;
+        std::vector<IconId> icons;
         names.reserve(app.files.entries.size());
-        for (const FileEntry &entry : app.files.entries) {
-            names.push_back(entry.is_dir ? "[DIR] " + entry.name : entry.name);
+        icons.reserve(app.files.entries.size());
+        int selected_index = -1;
+        for (std::size_t i = 0; i < app.files.entries.size(); ++i) {
+            const FileEntry &entry = app.files.entries[i];
+            names.push_back(entry.name);
+            icons.push_back(entry.is_dir
+                                ? IconId::Folder
+                                : (has_wav_extension(entry.name) ? IconId::Wave
+                                                                 : IconId::File));
+            if (entry.path == app.files.selected) {
+                selected_index = static_cast<int>(i);
+            }
         }
         if (names.empty()) names.push_back("(empty folder)");
-        ui.list("file.browser.list", names, -1,
+        ui.list("file.browser.list", names, icons, selected_index,
                 rect(panel.x + 4.0f, panel.y + 36.0f,
-                     panel.w - 8.0f, std::max(40.0f, panel.h - 62.0f)),
-                [&app](Widget &widget) {
-                    if (widget.selected_item < 0 ||
-                        static_cast<std::size_t>(widget.selected_item) >=
-                            app.files.entries.size()) {
-                        return;
-                    }
-                    const FileEntry entry =
-                        app.files.entries[static_cast<std::size_t>(widget.selected_item)];
-                    const double now = glfwGetTime();
-                    if (app.files.last_click_path == entry.path &&
-                        now - app.files.last_click_time <= 0.4) {
-                        app.files.last_click_time = 0.0;
-                        app.files.last_click_path.clear();
-                        activate_file_entry(app, entry);
-                    } else {
-                        app.files.last_click_time = now;
-                        app.files.last_click_path = entry.path;
-                        app.files.selected = entry.path;
-                    }
-                });
+                     panel.w - 8.0f, std::max(40.0f, panel.h - 62.0f)));
 
         const char *footer = app.files.status.empty()
             ? (app.files.chooser ? "Double-click a file to select"
@@ -2905,8 +2997,9 @@ void declare_ui(App &app) {
                             id.c_str(), ("FILE: " + file_label).c_str(),
                             box,
                             [&app, selected_index](Widget &) {
-                                open_fx_path_popup(app, app.fx.master,
-                                                   app.fx.track, selected_index);
+                                open_file_browser_chooser(
+                                    app, app.fx.master, app.fx.track,
+                                    selected_index);
                             });
                         break;
                     }
@@ -2998,39 +3091,6 @@ void declare_ui(App &app) {
                 }
             }
         }
-        ui.end_popup();
-    }
-
-    if (app.fx.path_popup && ui.popup_open("fx.path.popup")) {
-        const Rect popup = rect(static_cast<float>(app.fb_width) * 0.5f - 220.0f,
-                                static_cast<float>(app.fb_height) * 0.5f - 70.0f,
-                                440.0f, 140.0f);
-        ui.begin_popup("fx.path.popup", popup, true);
-        ui.text_field("fx.path.text", app.fx.path_buffer.c_str(),
-                      rect(popup.x + 10.0f, popup.y + 12.0f,
-                           popup.w - 20.0f, 30.0f),
-                      [&app](Widget &widget) {
-                          app.fx.path_buffer = widget.text;
-                          if (widget.activation == 1) apply_fx_path_popup(app);
-                      });
-        ui.button("fx.path.cancel", "CANCEL",
-                  rect(popup.x + 20.0f, popup.y + 98.0f, 90.0f, 26.0f),
-                  [&app](Widget &) {
-                      app.fx.path_popup = false;
-                      app.ui.close_popup("fx.path.popup");
-                  });
-        ui.button("fx.path.browse", "BROWSE",
-                  rect(popup.x + 132.0f, popup.y + 98.0f, 90.0f, 26.0f),
-                  [&app](Widget &) {
-                      app.fx.path_popup = false;
-                      app.ui.close_popup("fx.path.popup");
-                      open_file_browser_chooser(app, app.fx.path_master,
-                                                app.fx.path_track,
-                                                app.fx.path_index);
-                  });
-        ui.button("fx.path.ok", "OK",
-                  rect(popup.x + 330.0f, popup.y + 98.0f, 90.0f, 26.0f),
-                  [&app](Widget &) { apply_fx_path_popup(app); });
         ui.end_popup();
     }
 
@@ -3190,6 +3250,7 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
             seek_to_x(app, mouse_x);
         }
     } else if (clicked && over_arrange) {
+        if (detect_double_click_midi(app, mouse_x, mouse_y)) return;
         const ClipHit hit = hit_test_clip(app, mouse_x, mouse_y);
         if (hit.valid()) {
             editor.select_clip(hit.track_id, hit.clip_id, additive);
@@ -3407,6 +3468,9 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "Could not publish audio snapshot: %s\n",
                      publish_error.c_str());
     }
+    app.tempo_text = format_tempo(app.project.tempo);
+    sync_metronome_samples(app);
+    nw_audio_set_metronome(app.audio, app.metronome);
     apply_track_inputs(app);
     bind_ui_shortcuts(app);
     load_fx_plugins(app);
@@ -3566,10 +3630,12 @@ int main(int argc, char **argv) {
     }
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
+        app.ui_click_consumed = false;
         glfwPollEvents();
         ++app.frame;
 
         bool synthetic_click = false;
+        bool synthetic_press = false;
         float synthetic_x = 0.0f;
         float synthetic_y = 0.0f;
         bool synthetic_down = false;
@@ -3579,6 +3645,7 @@ int main(int argc, char **argv) {
             const unsigned long release_frame = press_frame + 2UL;
             if (app.frame < press_frame || app.frame > release_frame) continue;
             synthetic_click = true;
+            synthetic_press = app.frame == press_frame;
             synthetic_x = app.test_clicks[i].first;
             synthetic_y = app.test_clicks[i].second;
             synthetic_down = app.frame < release_frame;
@@ -3605,7 +3672,12 @@ int main(int argc, char **argv) {
         if (dt < 0.0) dt = 0.0;
         if (dt > 0.1) dt = 0.1;
 
+        if (synthetic_press) {
+            handle_file_browser_press(app, synthetic_x, synthetic_y, now);
+        }
+
         nw::perf_begin_sample();
+        sync_metronome_samples(app);
         nw_audio_update(app.audio, dt);
         if (app.bridge) app.bridge->reclaim();
         nw::perf_end_sample("publish");
@@ -3658,13 +3730,9 @@ int main(int argc, char **argv) {
         if (synthetic_click) mouse_down = synthetic_down;
         const bool clicked = mouse_down && !app.prev_mouse_down;
         const bool released = !mouse_down && app.prev_mouse_down;
+        const bool popup_open_at_press = app.ui.any_popup_open();
 
         const bool was_velocity_focused = midi_velocity_focused(app);
-
-        if (!app.ui.any_popup_open() && clicked &&
-            point_in(app.layout.arrange, frame_x, frame_y)) {
-            detect_double_click_midi(app, frame_x, frame_y);
-        }
 
         if (app.midi && app.midi->is_open()) {
             if (app.midi_ui.input_blocked_until_release) {
@@ -3705,12 +3773,27 @@ int main(int argc, char **argv) {
         }
         nw::perf_end_sample("ui");
 
-        if (!app.ui.any_popup_open()) {
-            handle_arrange_gestures(app, window, frame_x, frame_y,
-                                    mouse_down, clicked, released);
-            if (playing && !app.editor->dragging() && !app.ruler_scrubbing) {
-                autoscroll_to_playhead(app, playhead_time);
+        const bool in_file_browser =
+            app.files.open && point_in(app.layout.file_browser, frame_x, frame_y);
+        const bool click_consumed =
+            app.ui_click_consumed || popup_open_at_press ||
+            app.ui.any_popup_open() || in_file_browser ||
+            app.ui.hovered_widget() != nullptr;
+
+        if (clicked && !click_consumed &&
+            point_in(app.layout.track_headers, frame_x, frame_y)) {
+            const int track_index = track_at_y(app, frame_y, false);
+            if (track_index >= 0) {
+                set_primary_track(app, app.arrangement.track_id(track_index),
+                                  false);
             }
+        }
+
+        handle_arrange_gestures(app, window, frame_x, frame_y, mouse_down,
+                                clicked && !click_consumed, released);
+        if (!app.ui.any_popup_open() && playing && !app.editor->dragging() &&
+            !app.ruler_scrubbing) {
+            autoscroll_to_playhead(app, playhead_time);
         }
 
         nw::perf_begin_sample();

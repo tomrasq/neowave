@@ -36,7 +36,8 @@ COMMON_CPP_SOURCES := \
 	src/core/json.cpp \
 	src/model/project.cpp \
 	src/io/wav.cpp \
-	src/io/project_io.cpp
+	src/io/project_io.cpp \
+	src/audio/click_samples.cpp
 
 ENGINE_C_SOURCES := \
 	src/audio/engine.c \

@@ -10,8 +10,13 @@ namespace nw {
 
 namespace {
 
-constexpr float kMeterWidth = 14.0f;
+constexpr float kMeterWidth = 16.0f;
+constexpr float kMeterClipWidth = 16.0f;
 constexpr float kMeterMaxHeight = 480.0f;
+constexpr float kMeterPadding = 4.0f;
+constexpr float kMeterBarGap = 6.0f;
+constexpr float kMeterClipHeight = 4.0f;
+constexpr float kReadoutGap = 8.0f;
 constexpr float kClipHoldSeconds = 1.5f;
 
 float linear_to_db(float linear) {
@@ -39,7 +44,7 @@ void draw_meter_bar(Renderer &renderer, float x, float y, float h,
                     float level) {
     if (h <= 0.0f) return;
 
-    renderer.rectf(rect(x, y, kMeterWidth, h), kThemeBgDark);
+    renderer.rectf(rect(x, y, kMeterWidth, h), kThemeMeterTrough);
     const float fill = db_to_normalized(linear_to_db(level));
     if (fill <= 0.001f) return;
 
@@ -66,10 +71,21 @@ void draw_meter_bar(Renderer &renderer, float x, float y, float h,
     }
 }
 
-void draw_right_text(Renderer &renderer, const char *text, float right,
-                     float y, Color color) {
-    const float width = renderer.text_width(text, FontId::Mono);
-    renderer.text(right - width, y, text, color, FontId::Mono);
+/* Readouts sit in the header above the bar. Each label is aligned to the
+ * inner edge of its clip box: the left label ends at the left box's right
+ * edge, and the right label starts at the right box's left edge. */
+void draw_meter_readout(Renderer &renderer, float label_edge_x,
+                        float clip_center_x, float label_y,
+                        const char *label, bool clipped, bool label_right) {
+    const float label_h = renderer.text_height(FontId::Tiny);
+    const float clip_y = label_y + label_h + kReadoutGap;
+
+    const float label_w = renderer.text_width(label, FontId::Tiny);
+    const float label_x = label_right ? label_edge_x - label_w : label_edge_x;
+    renderer.text(label_x, label_y, label, kThemeMeterText, FontId::Tiny);
+    renderer.rectf(rect(clip_center_x - kMeterClipWidth * 0.5f, clip_y,
+                        kMeterClipWidth, kMeterClipHeight),
+                   clipped ? kThemeAccentRed : kThemeMeterClipIdle);
 }
 
 void draw_needle(Renderer &renderer, const Layout &layout,
@@ -158,41 +174,44 @@ void draw_master_meters(Renderer &renderer, const Layout &layout,
     const Rect &m = layout.meters;
     if (m.w <= 0.0f || m.h <= 0.0f) return;
 
-    const float right_edge = m.x + m.w - 6.0f;
-    const float bar_r = right_edge - kMeterWidth;
-    const float bar_l = bar_r - kMeterWidth - 4.0f;
+    /* The panel fills the whole meter column, from below the ruler down to
+     * (but not over) the pinned master strip. */
+    renderer.rectf(m, kThemeMeterPanel);
+
+    const float pair_w = kMeterWidth * 2.0f + kMeterBarGap;
+    const float pair_x = m.x + (m.w - pair_w) * 0.5f;
+    const float bar_l = pair_x;
+    const float bar_r = pair_x + kMeterWidth + kMeterBarGap;
+
+    /* Anchor the readouts to the bar: 8px from label to clip box, then 8px
+     * from the clip box to the top of the meter column. */
+    const float label_h = renderer.text_height(FontId::Tiny);
+    const float min_top = m.y + kMeterPadding + label_h +
+                          kReadoutGap + kMeterClipHeight + kReadoutGap;
+    const float bar_bottom = m.y + m.h - kMeterPadding;
+    if (bar_bottom <= min_top) return;
+
     const float h = std::max(1.0f, std::min(kMeterMaxHeight,
-                                            m.h - 6.0f));
-    const float y = m.y + m.h - h - 6.0f;
+                                            bar_bottom - min_top));
+    const float bar_y = bar_bottom - h;
+    const float clip_y = bar_y - kReadoutGap - kMeterClipHeight;
+    const float label_y = clip_y - kReadoutGap - label_h;
 
-    draw_meter_bar(renderer, bar_l, y, h, state.meter_l);
-    draw_meter_bar(renderer, bar_r, y, h, state.meter_r);
+    draw_meter_bar(renderer, bar_l, bar_y, h, state.meter_l);
+    draw_meter_bar(renderer, bar_r, bar_y, h, state.meter_r);
 
-    const float text_right = bar_l - 8.0f;
-    if (text_right <= 0.0f) return;
-
-    char level[64];
-    std::snprintf(level, sizeof(level), "L %.1f dB",
+    char level_l[16];
+    char level_r[16];
+    std::snprintf(level_l, sizeof(level_l), "%.1f",
                   linear_to_db(state.meter_l));
-    draw_right_text(renderer, level, text_right, y + 2.0f, kThemeText);
-    std::snprintf(level, sizeof(level), "R %.1f dB",
+    std::snprintf(level_r, sizeof(level_r), "%.1f",
                   linear_to_db(state.meter_r));
-    draw_right_text(renderer, level, text_right, y + 18.0f, kThemeText);
 
-    float clip_y = y + 34.0f;
-    if (state.clip_hold_l > 0.0f) {
-        std::snprintf(level, sizeof(level), "L +%.1f dB CLIP",
-                      state.clip_db_l);
-        draw_right_text(renderer, level, text_right, clip_y,
-                        kThemeAccentRed);
-        clip_y += 16.0f;
-    }
-    if (state.clip_hold_r > 0.0f) {
-        std::snprintf(level, sizeof(level), "R +%.1f dB CLIP",
-                      state.clip_db_r);
-        draw_right_text(renderer, level, text_right, clip_y,
-                        kThemeAccentRed);
-    }
+    draw_meter_readout(renderer, bar_l + kMeterWidth,
+                       bar_l + kMeterWidth * 0.5f, label_y,
+                       level_l, state.clip_hold_l > 0.0f, true);
+    draw_meter_readout(renderer, bar_r, bar_r + kMeterWidth * 0.5f, label_y,
+                       level_r, state.clip_hold_r > 0.0f, false);
 }
 
 void update_meter_state(OverlayState &state, float meter_l, float meter_r,
