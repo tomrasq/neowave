@@ -62,6 +62,17 @@ void nw_audio_reset(NwAudioEngine *engine);
 void nw_audio_set_time(NwAudioEngine *engine, double seconds);
 /* Stop held voices without rewinding the transport. */
 void nw_audio_flush_voices(NwAudioEngine *engine);
+
+/* Editor preview renders only the identified MIDI clip through its owning
+ * track's FX chain, looping it independently of the transport. The track and
+ * clip are addressed by stable ids; no raw pointers cross into the callback. */
+void nw_audio_set_midi_preview(NwAudioEngine *engine, bool active,
+                               uint64_t track_id, uint64_t clip_id,
+                               int start_tick);
+void nw_audio_seek_midi_preview(NwAudioEngine *engine, int start_tick);
+bool nw_audio_preview_active(const NwAudioEngine *engine);
+int nw_audio_preview_tick(const NwAudioEngine *engine);
+
 void nw_audio_update(NwAudioEngine *engine, double dt);
 double nw_audio_time(const NwAudioEngine *engine);
 void nw_audio_meters(const NwAudioEngine *engine, float *left, float *right);

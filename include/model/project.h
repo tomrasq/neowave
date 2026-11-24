@@ -35,6 +35,9 @@ struct MidiNote {
     int length_tick = 0;
     int pitch = 0;
     int velocity = 100;
+    /* Session-stable identity. Editor selection, gestures, clipboard and MIDI
+     * undo snapshots refer to notes by this id, never by array position. */
+    StableId id = kInvalidStableId;
 };
 
 struct PeakBuffer {

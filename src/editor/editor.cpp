@@ -36,6 +36,15 @@ int remap_group_id(int group, ProjectModel *project,
     return next;
 }
 
+/* Copies of clips must not duplicate note ids: each note identity belongs to a
+ * single clip instance, and MIDI editor history/clipboard depend on that. */
+void reassign_note_ids(ClipModel *clip, ProjectModel *project) {
+    if (!clip || !project) return;
+    for (MidiNote &note : clip->notes) {
+        note.id = project->allocate_id();
+    }
+}
+
 double available_duration(const ClipModel &clip, double tempo) {
     if (clip.kind == ClipKind::Audio && clip.has_audio_data()) {
         const int rate = clip.audio_sample_rate > 0 ? clip.audio_sample_rate
@@ -622,6 +631,7 @@ EditFlags Editor::duplicate_selected() {
         copy.legacy_id = 0;
         copy.selected = true;
         copy.group_id = remap_group_id(source.group_id, project_, &group_remap);
+        reassign_note_ids(&copy, project_);
         InsertClip edit;
         edit.track_id = ref.track_id;
         edit.index = ref.clip_index + 1;
@@ -687,6 +697,7 @@ EditFlags Editor::split_selected_at(double time) {
                     if (end_tick > split_tick) {
                         leading.length_tick = split_tick - note.start_tick;
                         MidiNote continuation = note;
+                        continuation.id = project_->allocate_id();
                         continuation.start_tick = split_tick;
                         continuation.length_tick = static_cast<int>(
                             std::min<long long>(end_tick - split_tick, INT_MAX));
@@ -1010,6 +1021,7 @@ EditFlags Editor::paste_at(double playhead_time, int anchor_track_index) {
         copy.selected = true;
         copy.start_time = std::max(0.0, entry.clip.start_time + time_offset);
         copy.group_id = remap_group_id(entry.group_id, project_, &group_remap);
+        reassign_note_ids(&copy, project_);
 
         InsertClip edit;
         edit.track_id = project_->tracks[static_cast<std::size_t>(destination)].id;

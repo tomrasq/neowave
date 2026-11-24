@@ -31,6 +31,8 @@ typedef enum NwAudioCommandKind {
     NW_AUDIO_CMD_REMOVE_CLIP,
     NW_AUDIO_CMD_SET_FX_ENABLED,
     NW_AUDIO_CMD_SET_FX_PORT,
+    NW_AUDIO_CMD_SET_MIDI_PREVIEW,
+    NW_AUDIO_CMD_SEEK_MIDI_PREVIEW,
 } NwAudioCommandKind;
 
 typedef struct NwAudioCommand {
@@ -87,6 +89,13 @@ typedef struct NwAudioCommand {
             uint32_t port_index;
             float value;
         } fx_port;
+
+        struct {
+            bool active;
+            uint64_t track_id;
+            uint64_t clip_id;
+            int32_t start_tick;
+        } preview;
     } payload;
 } NwAudioCommand;
 
@@ -101,6 +110,8 @@ typedef struct NwAudioSnapshot {
     bool playing;
     float meter_l;
     float meter_r;
+    bool preview_active;
+    uint64_t preview_frame;
 } NwAudioSnapshot;
 
 #ifdef __cplusplus
