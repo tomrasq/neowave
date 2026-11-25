@@ -29,6 +29,7 @@
 #include "render/assets.h"
 #include "render/fbo_cache.h"
 #include "render/renderer.h"
+#include "ui/fx_grid.h"
 #include "ui/layout.h"
 #include "ui/overlay.h"
 #include "ui/theme.h"
@@ -114,8 +115,7 @@ struct FxUiState {
     bool open = false;
     bool master = false;
     StableId track = kInvalidStableId;
-    int plugin_scroll = 0;
-    /* Legacy panels scroll their contents in pixels, not widget rows. */
+    /* FX panels scroll their contents in pixels, not widget rows. */
     float param_scroll_px = 0.0f;
     float plugin_scroll_px = 0.0f;
     /* Wheel targets; the visible offsets above ease toward these values. */
@@ -1818,9 +1818,10 @@ Rect project_popup_rect(const App &app) {
 }
 
 Rect fx_rack_rect(const App &app) {
-    /* Legacy uses integer dimensions: pw = w*64%, ph = pw*70%. */
+    /* Width follows the legacy 64% rule; height gets two extra percent so the
+     * taller fader cards and wider section margins still fit comfortably. */
     const int width = app.fb_width * 64 / 100;
-    const int height = width * 70 / 100;
+    const int height = width * 72 / 100;
     return rect(static_cast<float>((app.fb_width - width) / 2),
                 static_cast<float>((app.fb_height - height) / 2),
                 static_cast<float>(width), static_cast<float>(height));
@@ -1830,70 +1831,59 @@ Rect fx_plugins_rect(const App &app) {
     const Rect rack = fx_rack_rect(app);
     const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
                            rack.w - 12.0f, rack.h - 12.0f);
-    const float plugins_h = static_cast<float>(
-        static_cast<int>(rack.h) * 24 / 100);
+    /* Grow the browser when needed so six plugin rows fit without a
+     * scrollbar; it may then take more than the legacy 24% of the rack. */
+    const float plugins_h = std::max(
+        static_cast<float>(static_cast<int>(rack.h) * 24 / 100),
+        static_cast<float>(fx_plugin_min_panel_height()));
     const float plugins_y = body.y + body.h - 4.0f - plugins_h;
     return rect(body.x + 4.0f, plugins_y, body.w - 8.0f, plugins_h);
 }
 
 struct FxPluginGrid {
-    int max_rows = 1;
     int cols = 1;
     int rows = 0;
-    int max_scroll = 0;
-    int scroll = 0;
     int scroll_max_px = 0;
     float visible_ratio = 1.0f;
 };
 
 FxPluginGrid fx_plugin_grid(const App &app) {
-    constexpr int kItemWidth = 340;
-    constexpr int kItemHeight = 26;
-    constexpr int kItemGap = 4;
-    constexpr int kPanelPadding = 6;
-    constexpr int kMaxColumns = 3;
-
     const Rect outer = fx_plugins_rect(app);
-    const float inner_w = std::max(1.0f, outer.w - 8.0f);
+    const FxPluginGridLayout layout = fx_plugin_grid_layout(
+        static_cast<int>(app.plugins.size()), static_cast<int>(outer.w),
+        static_cast<int>(outer.h));
 
     FxPluginGrid grid;
-    /* Legacy measures rows against the panel rect, not its inset body. */
-    grid.max_rows = std::max(1, static_cast<int>(outer.h) / kItemHeight);
-    const int max_cols = std::max(1, static_cast<int>(inner_w) / kItemWidth);
-    const int count = static_cast<int>(app.plugins.size());
-    const int needed_cols = count > 0
-        ? (count + grid.max_rows - 1) / grid.max_rows : 1;
-    grid.cols = std::min({needed_cols, kMaxColumns, max_cols});
-    grid.cols = std::max(1, grid.cols);
-    grid.rows = count > 0 ? (count + grid.cols - 1) / grid.cols : 0;
-    grid.max_scroll = std::max(0, grid.rows - grid.max_rows);
-    grid.scroll = std::max(0, std::min(app.fx.plugin_scroll, grid.max_scroll));
-
-    /* microui's content size excludes the trailing row spacing but adds the
-     * container padding once it builds the scrollbar. */
-    const int content_h = grid.rows > 0
-        ? grid.rows * kItemHeight + (grid.rows - 1) * kItemGap : 0;
-    const int scroll_content_h = content_h + 2 * kPanelPadding;
+    grid.cols = layout.cols;
+    grid.rows = layout.rows;
+    /* Scrolling only moves the pixels; the column-major index mapping below
+     * stays fixed so a plugin never changes column while scrolling. */
     grid.scroll_max_px = std::max(
-        0, scroll_content_h - static_cast<int>(outer.h));
-    grid.visible_ratio = scroll_content_h > 0
-        ? static_cast<float>(outer.h) / static_cast<float>(scroll_content_h)
+        0, layout.content_height - static_cast<int>(outer.h));
+    grid.visible_ratio = layout.content_height > 0
+        ? static_cast<float>(outer.h) /
+              static_cast<float>(layout.content_height)
         : 1.0f;
     return grid;
 }
 
-/* Legacy FX rack geometry: narrow vertical faders in a fixed-width card,
- * discrete controls piled to their right instead of sharing the fader grid. */
+/* FX rack geometry: narrow vertical faders in a fixed-width card, discrete
+ * controls piled to their right instead of sharing the fader grid. */
 constexpr float kFxCellPadX = 12.0f;
 constexpr float kFxControlGap = 32.0f;
 constexpr float kFxButtonPadX = 12.0f;
 constexpr float kFxButtonPadY = 4.0f;
 constexpr float kFxButtonGap = 8.0f;
-constexpr float kFxFaderWidth = 12.0f;
+constexpr float kFxFaderWidth = 8.0f;
 constexpr float kFxFaderCardWidth = 84.0f;
-constexpr float kFxFaderCardHeight = 140.0f;
-constexpr float kFxFaderGap = 12.0f;
+constexpr float kFxFaderTopMargin = 18.0f;
+constexpr float kFxFaderBottomMargin = 22.0f;
+/* Card height = slider height (124) + both label margins (18 + 22). */
+constexpr float kFxFaderCardHeight = 164.0f;
+constexpr float kFxFaderGap = 4.0f;
 constexpr float kFxGroupGap = 16.0f;
+constexpr float kFxChainNamePad = 20.0f;
+constexpr float kFxChainMarkerWidth = kFxChainNamePad * 0.6f;
 
 enum class FxUiControlKind {
     Fader,
@@ -2066,6 +2056,24 @@ void fx_layout_discrete_controls(std::vector<FxUiControl> &controls,
     }
 }
 
+/* Flat right-pointing marker for the selected FX chain entry. It sits inside
+ * the name's left padding, so active and inactive names share one origin. */
+void draw_fx_chain_marker(Renderer &renderer, const Rect &r) {
+    const float width = std::min(r.w, kFxChainMarkerWidth);
+    const float height = std::min(r.h, 14.0f);
+    const float center_y = r.y + r.h * 0.5f;
+    const int columns = std::max(1, static_cast<int>(std::floor(width)));
+    for (int column = 0; column < columns; ++column) {
+        const float taper =
+            1.0f - static_cast<float>(column) / static_cast<float>(columns);
+        const float half_h = std::max(0.5f, taper * height * 0.5f);
+        renderer.rectf(rect(std::floor(r.x) + static_cast<float>(column),
+                            std::floor(center_y - half_h), 1.0f,
+                            std::max(1.0f, std::ceil(half_h * 2.0f))),
+                       kThemeAccentBlue);
+    }
+}
+
 Rect ruler_scroll_button_rect(const App &app, bool right) {
     constexpr float kButton = 28.0f;
     const float y = app.layout.ruler.y + 6.0f;
@@ -2179,7 +2187,6 @@ void declare_ui(App &app) {
                           app.fx.open = true;
                           app.fx.master = false;
                           app.fx.track = track_id;
-                          app.fx.plugin_scroll = 0;
                           app.fx.param_scroll_px = 0.0f;
                           app.fx.plugin_scroll_px = 0.0f;
                           app.fx.param_scroll_target_px = 0.0f;
@@ -2384,7 +2391,6 @@ void declare_ui(App &app) {
                       app.fx.open = true;
                       app.fx.master = true;
                       app.fx.track = kInvalidStableId;
-                      app.fx.plugin_scroll = 0;
                       app.fx.param_scroll_px = 0.0f;
                       app.fx.plugin_scroll_px = 0.0f;
                       app.fx.param_scroll_target_px = 0.0f;
@@ -2817,13 +2823,13 @@ void declare_ui(App &app) {
                 widget->font = FontId::Medium;
             }
 
-            const float plugins_h = rack.h * 0.24f;
-            const float plugins_y = body.y + body.h - 4.0f - plugins_h;
-            /* Legacy: header, 12px gap, 18px section labels, then the panels.
-             * The parameter panel ends 20px above the plugin label (18px label,
-             * 2px lead, 6px gap). */
+            const Rect browser_rect = fx_plugins_rect(app);
+            const float plugins_h = browser_rect.h;
+            const float plugins_y = browser_rect.y;
+            /* Header, 12px gap, 18px section labels, then an 8px bottom margin
+             * below the labels before the panels start. */
             const float section_label_y = body.y + 42.0f;
-            const float top_y = section_label_y + 20.0f;
+            const float top_y = section_label_y + 26.0f;
             const float panel_h = std::max(60.0f, plugins_y - top_y - 26.0f);
             const float chain_w = 340.0f;
             const Rect chain_rect = rect(body.x + 4.0f, top_y, chain_w, panel_h);
@@ -2899,12 +2905,11 @@ void declare_ui(App &app) {
                     ? app.project.master.selected_fx_index
                     : (selected_track ? selected_track->selected_fx_index : -1);
                 const bool selected = current_index == static_cast<int>(i);
-                const std::string fx_label =
-                    (selected ? std::string("> ") : std::string("  ")) +
-                    fx_plugin_name(app, fx);
+                const Rect name_area = rect(chain_rect.x + 38.0f, row_y,
+                                            chain_rect.w - 112.0f, 24.0f);
+                const std::string fx_label = fx_plugin_name(app, fx);
                 ui.button(("fx.select." + key).c_str(), fx_label.c_str(),
-                          rect(chain_rect.x + 38.0f, row_y,
-                               chain_rect.w - 112.0f, 24.0f),
+                          name_area,
                           [&app, i](Widget &) {
                               if (!app.fx.master) {
                                   TrackModel *track = find_track_model(app, app.fx.track);
@@ -2913,6 +2918,21 @@ void declare_ui(App &app) {
                                   app.project.master.selected_fx_index = static_cast<int>(i);
                               }
                           });
+                if (Widget *widget = ui.find(("fx.select." + key).c_str())) {
+                    widget->align_left = true;
+                    widget->text_inset_x = kFxChainNamePad - 6.0f;
+                }
+                /* Draw the marker after the button so it sits inside the
+                 * title's white area, within its 20px left padding. */
+                if (selected) {
+                    const float marker_x =
+                        name_area.x + (kFxChainNamePad - kFxChainMarkerWidth) * 0.5f;
+                    ui.custom(("fx.marker." + key).c_str(),
+                              rect(marker_x, row_y, kFxChainMarkerWidth, 24.0f),
+                              [](Renderer &renderer, const Rect &r) {
+                                  draw_fx_chain_marker(renderer, r);
+                              });
+                }
                 ui.icon_button(("fx.up." + key).c_str(), IconId::ArrowUp,
                                rect(chain_rect.x + chain_rect.w - 70.0f, row_y,
                                     26.0f, 24.0f),
@@ -3025,8 +3045,10 @@ void declare_ui(App &app) {
                             port_value_for(*control, control->default_value);
                         const float track_x =
                             origin_x + item.x + (item.w - kFxFaderWidth) * 0.5f;
-                        const float track_y = origin_y + item.y + 16.0f;
-                        const float track_h = item.h - 16.0f - 20.0f;
+                        const float track_y =
+                            origin_y + item.y + kFxFaderTopMargin;
+                        const float track_h =
+                            item.h - kFxFaderTopMargin - kFxFaderBottomMargin;
                         const Rect track = fx_clip_to_panel(
                             rect(track_x, track_y, kFxFaderWidth, track_h),
                             params_rect);
@@ -3160,14 +3182,14 @@ void declare_ui(App &app) {
                 }
             }
 
-            /* mu_begin_panel() insets its body by 6px, and mu_layout_row()
-             * advances by the item size plus the 4px style spacing. */
-            const Rect plugins_inner = rect(plugins_rect.x + 6.0f,
-                                             plugins_rect.y + 6.0f,
-                                             plugins_rect.w - 12.0f,
-                                             plugins_rect.h - 12.0f);
+            /* The plugin browser uses a smaller inset than the other FX
+             * panels so six 26px rows fit without a scrollbar. */
+            const Rect plugins_inner = rect(
+                plugins_rect.x + static_cast<float>(kFxPluginPanelPadding),
+                plugins_rect.y + static_cast<float>(kFxPluginPanelPadding),
+                plugins_rect.w - 2.0f * static_cast<float>(kFxPluginPanelPadding),
+                plugins_rect.h - 2.0f * static_cast<float>(kFxPluginPanelPadding));
             const FxPluginGrid plugin_grid = fx_plugin_grid(app);
-            app.fx.plugin_scroll = plugin_grid.scroll;
             app.fx.plugin_scroll_px = std::max(
                 0.0f, std::min(app.fx.plugin_scroll_px,
                                static_cast<float>(plugin_grid.scroll_max_px)));
@@ -3185,10 +3207,9 @@ void declare_ui(App &app) {
                     widget->text_color = kThemeTextDim;
                 }
             } else {
-                for (int row = 0; row < plugin_grid.max_rows; ++row) {
+                for (int row = 0; row < plugin_grid.rows; ++row) {
                     for (int col = 0; col < plugin_grid.cols; ++col) {
-                        const int index = col * plugin_grid.rows +
-                                          plugin_grid.scroll + row;
+                        const int index = col * plugin_grid.rows + row;
                         if (index < 0 ||
                             static_cast<std::size_t>(index) >= app.plugins.size()) {
                             continue;
@@ -3200,11 +3221,13 @@ void declare_ui(App &app) {
                                                std::to_string(index);
                         const Rect box = fx_clip_to_panel(
                             rect(plugins_inner.x +
-                                     static_cast<float>(col) * 344.0f,
+                                     static_cast<float>(col) * static_cast<float>(kFxPluginItemWidth + kFxPluginItemGap),
                                  plugins_inner.y -
                                      app.fx.plugin_scroll_px +
-                                     static_cast<float>(row) * 30.0f,
-                                 340.0f, 26.0f),
+                                     static_cast<float>(row) *
+                                          static_cast<float>(kFxPluginItemPitch),
+                                 static_cast<float>(kFxPluginItemWidth),
+                                  static_cast<float>(kFxPluginItemHeight)),
                             plugins_rect);
                         if (box.w <= 0.0f || box.h <= 0.0f) continue;
                         ui.button(
@@ -3469,17 +3492,11 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     if (app->ui.popup_open("fx.rack") &&
         point_in(fx_plugins_rect(*app), fx, fy)) {
         const FxPluginGrid grid = fx_plugin_grid(*app);
-        if (grid.scroll_max_px > 0) {
-            const float delta = yoffset > 0.0 ? -4.0f
-                                : (yoffset < 0.0 ? 4.0f : 0.0f);
-            app->fx.plugin_scroll_target_px = std::max(
-                0.0f, std::min(app->fx.plugin_scroll_target_px + delta,
-                               static_cast<float>(grid.scroll_max_px)));
-        } else {
-            const int delta = yoffset > 0.0 ? -1 : (yoffset < 0.0 ? 1 : 0);
-            app->fx.plugin_scroll = std::max(0, std::min(
-                grid.scroll + delta, grid.max_scroll));
-        }
+        const float delta = yoffset > 0.0 ? -4.0f
+                            : (yoffset < 0.0 ? 4.0f : 0.0f);
+        app->fx.plugin_scroll_target_px = std::max(
+            0.0f, std::min(app->fx.plugin_scroll_target_px + delta,
+                           static_cast<float>(grid.scroll_max_px)));
         return;
     }
 
@@ -3665,7 +3682,6 @@ int main(int argc, char **argv) {
             app.fx.open = true;
             app.fx.master = false;
             app.fx.track = app.project.tracks.front().id;
-            app.fx.plugin_scroll = 0;
             app.fx.param_scroll_px = 0.0f;
             app.fx.plugin_scroll_px = 0.0f;
             app.fx.param_scroll_target_px = 0.0f;

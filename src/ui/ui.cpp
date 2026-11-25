@@ -206,6 +206,7 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->active_color = spec.active_color;
         widget->transparent = spec.transparent;
         widget->align_left = spec.align_left;
+        widget->text_inset_x = spec.text_inset_x;
         widget->medium_bg = spec.medium_bg;
         widget->center_text = spec.center_text;
         widget->items = spec.items;
@@ -1029,7 +1030,7 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
             renderer.rectf_rounded(r, bg, kUiCornerRadius);
         }
         if (widget.align_left) {
-            renderer.text(r.x + 6.0f,
+            renderer.text(r.x + 6.0f + widget.text_inset_x,
                           r.y + (r.h - renderer.text_height(widget.font)) * 0.5f,
                           widget.label.c_str(), widget.text_color, widget.font);
         } else {

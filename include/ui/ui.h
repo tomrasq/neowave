@@ -128,6 +128,9 @@ struct Widget {
     /* Old-style menu rows paint no button face and align their label left. */
     bool transparent = false;
     bool align_left = false;
+    /* Extra left inset for left-aligned labels, measured from the button's
+     * usual 6px text margin. */
+    float text_inset_x = 0.0f;
     /* Legacy labels outside panels use the medium font and dim text colour. */
     FontId font = FontId::Small;
     Color text_color = kThemeText;
