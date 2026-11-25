@@ -1,4 +1,5 @@
 #include "render/assets.h"
+#include "ui/fx_grid.h"
 #include "ui/layout.h"
 #include "ui/theme.h"
 #include "ui/ui.h"
@@ -538,6 +539,29 @@ void test_ui_text_field_font() {
     CHECK(ui.find("tempo")->font == FontId::Medium);
 }
 
+void test_fx_plugin_grid_capacity() {
+    const int wide = 1200;
+    const int tall = fx_plugin_min_panel_height() + 20;
+
+    const FxPluginGridLayout twelve = fx_plugin_grid_layout(12, wide, tall);
+    CHECK_EQ(twelve.cols, 2);
+    CHECK_EQ(twelve.rows, 6);
+    CHECK_EQ(twelve.max_scroll_rows, 0);
+    CHECK(twelve.content_height <= tall);
+
+    const FxPluginGridLayout eighteen = fx_plugin_grid_layout(18, wide, tall);
+    CHECK_EQ(eighteen.cols, 3);
+    CHECK_EQ(eighteen.rows, 6);
+    CHECK_EQ(eighteen.max_scroll_rows, 0);
+    CHECK(eighteen.content_height <= tall);
+
+    const FxPluginGridLayout nineteen = fx_plugin_grid_layout(19, wide, tall);
+    CHECK_EQ(nineteen.cols, 3);
+    CHECK_EQ(nineteen.rows, 7);
+    CHECK_EQ(nineteen.max_scroll_rows, 1);
+    CHECK(nineteen.content_height > tall);
+}
+
 void test_asset_resolution() {
     CHECK(!asset_root().empty());
     CHECK(asset_exists("icon_atlas.rgba"));
@@ -562,6 +586,7 @@ int main() {
     test_ui_popups_and_shortcuts();
     test_ui_slider_drag();
     test_ui_compact_widgets();
+    test_fx_plugin_grid_capacity();
     test_asset_resolution();
 
     std::cout << "phase5: " << g_checks << " checks, " << g_failures
