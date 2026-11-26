@@ -223,16 +223,29 @@ int main(int argc, char **argv) {
                 app.fx.plugin_scroll_px, app.fx.plugin_scroll_target_px);
             if (arrangement_easing) app.static_dirty = true;
 
+            /* declare_ui() reads track rows/count from app.arrangement, which is
+             * synced from the project by rebuild_static_layer(). Do that first
+             * so widgets match the current project state. */
+            if (app.static_dirty) {
+                rebuild_static_layer(app);
+                ui_dirty_pending = true;
+            }
+
             app.ui.begin(frame_x, frame_y, mouse_down, clicked, released);
             declare_ui(app);
             app.ui.end();
             if (app.ui.ui_dirty()) ui_dirty_pending = true;
-            if (app.files.open != last_files_open) {
-                /* The browser toggle runs inside UI::process_events(), after
-                 * declare_ui() already built this frame's widgets. Re-declare
-                 * with input disabled so the new panel exists before rendering;
-                 * otherwise last_files_open advances on a frame that never drew
-                 * the browser and it stays hidden until the next mouse move. */
+            if (released || app.files.open != last_files_open) {
+                /* Widget activation runs inside UI::process_events(), after
+                 * declare_ui() already built this frame's widgets. Any release
+                 * can change UI structure (add/delete track, toggle browser,
+                 * open a popup, ...) so re-declare with input disabled to make
+                 * the new widgets visible in this frame. Otherwise they stay
+                 * blank until a mouse move forces another declare pass. */
+                if (app.static_dirty) {
+                    rebuild_static_layer(app);
+                    ui_dirty_pending = true;
+                }
                 app.ui.begin(frame_x, frame_y, false, false, false);
                 declare_ui(app);
                 app.ui.end();
@@ -320,8 +333,6 @@ int main(int argc, char **argv) {
             app.prev_mouse_down = mouse_down;
             continue;
         }
-
-        if (app.static_dirty) rebuild_static_layer(app);
 
         /* The cached FBO is an opaque full-window blit, so clearing the default
          * framebuffer first would just overwrite the same pixels twice. */
