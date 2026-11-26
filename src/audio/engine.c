@@ -622,6 +622,7 @@ static void process_commands(NwAudioEngine *engine) {
             atomic_store_explicit(&engine->playing,
                                   command.payload.transport.playing ? 1 : 0,
                                   memory_order_relaxed);
+            reset_fx_history(engine);
             engine->midi_reset_pending = true;
             resync_metronome(engine, current_project(engine));
             break;
@@ -629,6 +630,7 @@ static void process_commands(NwAudioEngine *engine) {
             atomic_store_explicit(&engine->transport_frame, 0,
                                   memory_order_relaxed);
             reset_held_voices(engine);
+            reset_fx_history(engine);
             engine->midi_reset_pending = true;
             resync_metronome_at(engine, current_project(engine), 0);
             break;
