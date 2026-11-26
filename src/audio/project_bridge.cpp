@@ -80,7 +80,7 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
     owner->pcm.reserve(pcm_count);
 
     auto build_fx_runtime = [&](const std::vector<FxEntry> &chain,
-                                uint64_t cache_key) {
+                                uint64_t cache_key, bool stereo_bus) {
         /* LV2 instances are stateful, so keep them alive across publishes whose
          * enabled chain is unchanged. Old owners retire them only after the
          * audio thread has completed a later generation. */
@@ -131,7 +131,8 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
             NwFxChainSpec fx_chain{specs.empty() ? nullptr : specs.data(),
                                    static_cast<uint32_t>(specs.size())};
             cached.runtime = std::shared_ptr<NwFxRuntime>(
-                nw_fx_runtime_create(&fx_chain, rate), nw_fx_runtime_destroy);
+                nw_fx_runtime_create(&fx_chain, rate, stereo_bus),
+                nw_fx_runtime_destroy);
             cached.signature = signature;
         }
         if (cached.runtime) {
@@ -157,7 +158,7 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
         rt_track.clip_count = static_cast<uint32_t>(track.clips.size());
 
         const std::shared_ptr<NwFxRuntime> fx_runtime =
-            build_fx_runtime(track.fx_chain, track.id);
+            build_fx_runtime(track.fx_chain, track.id, false);
         if (fx_runtime) {
             rt_track.fx.runtime = fx_runtime.get();
             rt_track.fx.process = &nw_fx_runtime_process;
@@ -230,7 +231,7 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
     }
 
     const std::shared_ptr<NwFxRuntime> master_fx =
-        build_fx_runtime(project.master.fx_chain, kInvalidStableId);
+        build_fx_runtime(project.master.fx_chain, kInvalidStableId, true);
     if (master_fx) {
         owner->project.master_fx.runtime = master_fx.get();
         owner->project.master_fx.process = &nw_fx_runtime_process;

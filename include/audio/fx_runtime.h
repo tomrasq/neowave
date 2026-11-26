@@ -70,8 +70,10 @@ void nw_fx_plugin_info_clear(NwFxPluginInfo *info, uint32_t count);
 bool nw_fx_library_path(NwFxPluginInfo *info, const char *path);
 
 /* All functions below except nw_fx_runtime_process() are UI-thread only. */
+/* `stereo_bus` requests dual-mono instances for mono plugins on a stereo bus
+ * (used for master FX so a mono plugin does not fold L/R and erase panning). */
 NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
-                                  uint32_t sample_rate);
+                                  uint32_t sample_rate, bool stereo_bus);
 void nw_fx_runtime_destroy(NwFxRuntime *runtime);
 bool nw_fx_runtime_handles_midi(const NwFxRuntime *runtime);
 /* Diagnostic count of MIDI events delivered to plugin atom inputs. */
@@ -84,8 +86,9 @@ bool nw_fx_runtime_set_port(NwFxRuntime *runtime, uint64_t fx_id,
                             uint32_t port_index, float value);
 
 /* RT-safe. Events carry absolute frame numbers within the current callback.
- * Left/right are the track's scratch buffers and are replaced by plugin output
- * (mono output is duplicated to both channels). */
+ * Left/right are the bus scratch buffers and are replaced by plugin output.
+ * Mono plugins on a track duplicate their output to both channels; on a stereo
+ * master bus they run as an independent L/R instance pair so panning survives. */
 void nw_fx_runtime_process(NwFxRuntime *runtime, float *left, float *right,
                            uint32_t frames, const NwMidiEvent *events,
                            uint32_t event_count);

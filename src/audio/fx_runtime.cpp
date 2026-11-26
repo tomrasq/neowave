@@ -328,6 +328,10 @@ extern "C" bool nw_fx_library_path(NwFxPluginInfo *info, const char *path) {
 struct NwFxRuntime {
     struct Plugin {
         LilvInstance *instance = nullptr;
+        /* Mono master FX run as an independent L/R pair so a mono plugin does
+         * not fold the stereo bus and erase track panning. */
+        LilvInstance *instance_r = nullptr;
+        bool dual_mono = false;
         uint32_t atom_in_port = kNoPort;
         uint32_t atom_out_port = kNoPort;
         uint32_t property_urid = 0;
@@ -356,6 +360,10 @@ struct NwFxRuntime {
                 lilv_instance_deactivate(instance);
                 lilv_instance_free(instance);
             }
+            if (instance_r) {
+                lilv_instance_deactivate(instance_r);
+                lilv_instance_free(instance_r);
+            }
         }
         Plugin() = default;
         Plugin(Plugin &&other) noexcept { *this = std::move(other); }
@@ -365,7 +373,13 @@ struct NwFxRuntime {
                 lilv_instance_deactivate(instance);
                 lilv_instance_free(instance);
             }
+            if (instance_r) {
+                lilv_instance_deactivate(instance_r);
+                lilv_instance_free(instance_r);
+            }
             instance = other.instance;
+            instance_r = other.instance_r;
+            dual_mono = other.dual_mono;
             atom_in_port = other.atom_in_port;
             atom_out_port = other.atom_out_port;
             property_urid = other.property_urid;
@@ -384,6 +398,8 @@ struct NwFxRuntime {
             std::memcpy(atom_in, other.atom_in, sizeof(atom_in));
             std::memcpy(atom_out, other.atom_out, sizeof(atom_out));
             other.instance = nullptr;
+            other.instance_r = nullptr;
+            other.dual_mono = false;
             other.worker_iface = nullptr;
             other.worker_schedule = {nullptr, schedule_work};
             other.runtime_owner = nullptr;
@@ -562,7 +578,8 @@ LV2_Worker_Status host_worker_respond(LV2_Worker_Respond_Handle, uint32_t,
 } // namespace
 
 extern "C" NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
-                                             uint32_t sample_rate) {
+                                             uint32_t sample_rate,
+                                             bool stereo_bus) {
     if (!spec || !ensure_host() || !plugins || sample_rate == 0) return nullptr;
 
     auto runtime = std::unique_ptr<NwFxRuntime>(new NwFxRuntime());
@@ -703,7 +720,42 @@ extern "C" NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
                 &item.control_values[c]);
         }
 
+        /* A mono plugin on a stereo master bus would otherwise read only the
+         * left channel and duplicate it to the right, erasing track panning.
+         * Give each channel its own DSP state. Worker plugins are excluded:
+         * their schedule handle is bound to the primary instance. */
+        const bool mono_audio =
+            item.audio_in[0] >= 0 && item.audio_out[0] >= 0 &&
+            item.audio_in[1] < 0 && item.audio_out[1] < 0;
+        if (stereo_bus && !item.worker_iface && mono_audio) {
+            item.instance_r = lilv_plugin_instantiate(
+                plugin, static_cast<double>(sample_rate), plugin_features);
+            if (item.instance_r) {
+                item.dual_mono = true;
+                lilv_instance_connect_port(item.instance_r, item.audio_in[0],
+                                           runtime->in_r.data());
+                lilv_instance_connect_port(item.instance_r, item.audio_out[0],
+                                           runtime->out_r.data());
+                if (item.atom_in_port != kNoPort) {
+                    lilv_instance_connect_port(item.instance_r,
+                                               item.atom_in_port,
+                                               item.atom_in);
+                }
+                if (item.atom_out_port != kNoPort) {
+                    lilv_instance_connect_port(item.instance_r,
+                                               item.atom_out_port,
+                                               item.atom_out);
+                }
+                for (std::size_t c = 0; c < item.control_ports.size(); ++c) {
+                    lilv_instance_connect_port(item.instance_r,
+                                               item.control_ports[c],
+                                               &item.control_values[c]);
+                }
+            }
+        }
+
         lilv_instance_activate(item.instance);
+        if (item.instance_r) lilv_instance_activate(item.instance_r);
     }
 
     lilv_node_free(input_port);
@@ -792,11 +844,20 @@ extern "C" void nw_fx_runtime_process(NwFxRuntime *runtime, float *left,
             lilv_instance_connect_port(plugin.instance, plugin.audio_out[1],
                                        out[1]);
         }
+        if (plugin.dual_mono && plugin.instance_r) {
+            lilv_instance_connect_port(plugin.instance_r, plugin.audio_in[0],
+                                       in[1]);
+            lilv_instance_connect_port(plugin.instance_r, plugin.audio_out[0],
+                                       out[1]);
+        }
 
         lilv_instance_run(plugin.instance, frames);
+        if (plugin.dual_mono && plugin.instance_r) {
+            lilv_instance_run(plugin.instance_r, frames);
+        }
         if (plugin.audio_out[0] >= 0) {
             emitted = true;
-            if (plugin.audio_out[1] < 0) {
+            if (plugin.audio_out[1] < 0 && !plugin.dual_mono) {
                 std::copy(out[0], out[0] + frames, out[1]);
             }
         }

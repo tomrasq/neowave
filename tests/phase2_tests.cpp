@@ -526,6 +526,60 @@ void test_meter_peak_accumulation() {
     nw_audio_destroy(engine);
 }
 
+void test_master_mono_fx_preserves_pan() {
+    for (float pan : {-1.0f, 0.0f, 1.0f}) {
+        NwAudioEngine *engine = nw_audio_create_offline();
+        CHECK(engine != nullptr);
+        if (!engine) return;
+
+        AudioBridge bridge(engine);
+        ProjectModel project = basic_project();
+        project.tracks[0].pan = pan;
+        project.tracks[0].clips.push_back(make_audio_clip(&project, 1000, 1.0f));
+
+        FxEntry eq;
+        eq.id = project.allocate_id();
+        eq.plugin_uri = "https://grumpydog.dev/plugins/grumpy-equalizer";
+        eq.enabled = true;
+        project.master.fx_chain.push_back(eq);
+        CHECK(bridge.publish(project));
+
+        NwAudioCommand command =
+            make_command(NW_AUDIO_CMD_SET_PLAYING, 30000);
+        command.payload.transport.playing = true;
+        CHECK(nw_audio_enqueue_command(engine, &command));
+
+        std::vector<float> left(1000, 0.0f);
+        std::vector<float> right(1000, 0.0f);
+        nw_audio_render(engine, left.data(), right.data(), 1000);
+
+        double left_sum = 0.0;
+        double right_sum = 0.0;
+        for (int i = 200; i < 800; ++i) {
+            left_sum += left[static_cast<std::size_t>(i)] *
+                        left[static_cast<std::size_t>(i)];
+            right_sum += right[static_cast<std::size_t>(i)] *
+                         right[static_cast<std::size_t>(i)];
+        }
+        const double left_rms = std::sqrt(left_sum / 600.0);
+        const double right_rms = std::sqrt(right_sum / 600.0);
+
+        if (pan < 0.0f) {
+            CHECK(left_rms > 0.1);
+            CHECK(right_rms < 1e-5);
+        } else if (pan > 0.0f) {
+            CHECK(left_rms < 1e-5);
+            CHECK(right_rms > 0.1);
+        } else {
+            CHECK(left_rms > 0.1);
+            CHECK(right_rms > 0.1);
+        }
+
+        bridge.detach();
+        nw_audio_destroy(engine);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -538,6 +592,7 @@ int main() {
     test_metronome_scheduling_and_mix();
     test_metronome_excluded_from_meters();
     test_meter_peak_accumulation();
+    test_master_mono_fx_preserves_pan();
 
     std::cout << "phase2 checks: " << g_checks << ", failures: " << g_failures
               << '\n';
