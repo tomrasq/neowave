@@ -36,6 +36,13 @@ bool write_wav_float(const std::string &path,
                      int channels, int sample_rate,
                      std::string *error = nullptr);
 
+/* 24-bit PCM WAV with a WAVE_FORMAT_EXTENSIBLE header. External converters
+ * such as the flac CLI reject the float (format tag 3) files above, but accept
+ * this format without warnings. */
+bool write_wav_pcm24(const std::string &path, const float *interleaved,
+                     std::size_t frame_count, int channels, int sample_rate,
+                     std::string *error = nullptr);
+
 bool split_stereo(const WavBuffer &source, std::vector<float> *left,
                   std::vector<float> *right, std::string *error = nullptr);
 

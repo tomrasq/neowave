@@ -798,7 +798,11 @@ bool export_mixdown(const ProjectModel &project,
 
     std::string path = name_or_path;
     if (!ends_with(path, ".wav")) path += ".wav";
-    return write_wav_float(path, interleaved, 2, rate, error);
+    /* Export PCM rather than 32-bit float: external converters such as the
+     * flac CLI reject WAV format tag 3. The internal per-clip WAV files stay
+     * float because Neowave reads them back itself. */
+    return write_wav_pcm24(path, interleaved.data(), interleaved.size() / 2U,
+                           2, rate, error);
 }
 
 } // namespace nw
