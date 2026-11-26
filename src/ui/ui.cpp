@@ -90,22 +90,12 @@ HorizontalSliderLayout horizontal_slider_layout(const Widget &widget,
 
 void UI::begin(const UiInput &input) {
     ++frame_;
-    if (has_pending_mouse_) {
-        mouse_x_ = pending_mouse_.mouse_x;
-        mouse_y_ = pending_mouse_.mouse_y;
-        mouse_down_ = pending_mouse_.mouse_down;
-        mouse_clicked_ = pending_mouse_.mouse_clicked;
-        mouse_released_ = pending_mouse_.mouse_released;
-        mods_ = pending_mouse_.mods;
-        has_pending_mouse_ = false;
-    } else {
-        mouse_x_ = input.mouse_x;
-        mouse_y_ = input.mouse_y;
-        mouse_down_ = input.mouse_down;
-        mouse_clicked_ = input.mouse_clicked;
-        mouse_released_ = input.mouse_released;
-        mods_ = input.mods;
-    }
+    mouse_x_ = input.mouse_x;
+    mouse_y_ = input.mouse_y;
+    mouse_down_ = input.mouse_down;
+    mouse_clicked_ = input.mouse_clicked;
+    mouse_released_ = input.mouse_released;
+    mods_ = input.mods;
 
     order_counter_ = 0;
     any_changed_ = false;
@@ -671,21 +661,6 @@ bool UI::wheel(float xoffset, float yoffset) {
         return true;
     }
     return false;
-}
-
-void UI::inject_mouse(const UiInput &input) {
-    pending_mouse_ = input;
-    has_pending_mouse_ = true;
-}
-
-bool UI::inject_key(UiKey key, int mods) {
-    const bool handled = key_event(key, mods, true);
-    key_event(key, mods, false);
-    return handled;
-}
-
-bool UI::inject_text(const char *text) {
-    return text_event(text);
 }
 
 void UI::focus(const char *id) {
@@ -1301,10 +1276,10 @@ void UI::draw_value_tip(Renderer &renderer, const Widget &widget) const {
 }
 
 void UI::draw(Renderer &renderer) const {
-    std::vector<std::size_t> order;
-    order.reserve(widgets_.size());
-    for (std::size_t i = 0; i < widgets_.size(); ++i) order.push_back(i);
-    std::stable_sort(order.begin(), order.end(),
+    draw_order_.clear();
+    draw_order_.reserve(widgets_.size());
+    for (std::size_t i = 0; i < widgets_.size(); ++i) draw_order_.push_back(i);
+    std::stable_sort(draw_order_.begin(), draw_order_.end(),
                      [this](std::size_t a, std::size_t b) {
         const Widget &wa = widgets_[a];
         const Widget &wb = widgets_[b];
@@ -1317,7 +1292,7 @@ void UI::draw(Renderer &renderer) const {
      * out of the viewport cannot paint over the ruler or transport. */
     Rect active_clip{};
     bool clipped = false;
-    for (std::size_t index : order) {
+    for (std::size_t index : draw_order_) {
         const Widget &widget = widgets_[index];
         if (!widget.visible || widget.layer == UiLayer::Popup) continue;
         if (clipped && !same_rect(widget.clip_rect, active_clip)) {
@@ -1351,7 +1326,7 @@ void UI::draw(Renderer &renderer) const {
         }
     }
 
-    for (std::size_t index : order) {
+    for (std::size_t index : draw_order_) {
         const Widget &widget = widgets_[index];
         if (!widget.visible || widget.layer != UiLayer::Popup) continue;
         draw_widget(renderer, widget);
@@ -1360,7 +1335,7 @@ void UI::draw(Renderer &renderer) const {
     /* Value tips paint last so adjacent sliders cannot obscure them. Modal
      * popups keep their backdrop free of floating readouts. */
     if (!any_modal_popup()) {
-        for (std::size_t index : order) {
+        for (std::size_t index : draw_order_) {
             const Widget &widget = widgets_[index];
             if (!widget.visible || widget.layer == UiLayer::Popup) continue;
             draw_value_tip(renderer, widget);

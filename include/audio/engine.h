@@ -13,20 +13,17 @@ extern "C" {
 
 typedef struct NwAudioEngine NwAudioEngine;
 
-typedef void (*NwMidiEventSink)(void *user, uint32_t frame, uint8_t status,
-                                uint8_t pitch, uint8_t velocity);
-
 /* Preferred backend: JACK when a server is available, otherwise the manual
  * backend driven by nw_audio_update(). */
 NwAudioEngine *nw_audio_create(void);
-/* Manual backend only. Useful for headless tests and deterministic rendering. */
+/* Manual backend only. Useful for offline rendering and bounce. */
 NwAudioEngine *nw_audio_create_offline(void);
 void nw_audio_destroy(NwAudioEngine *engine);
 
 bool nw_audio_using_jack(const NwAudioEngine *engine);
 
 /* Effective render sample rate (JACK rate when connected, else the published
- * snapshot or the default). Headless tests can override it with the setter. */
+ * snapshot or the default). The setter overrides it on an offline engine. */
 uint32_t nw_audio_sample_rate(const NwAudioEngine *engine);
 void nw_audio_set_sample_rate(NwAudioEngine *engine, uint32_t rate);
 
@@ -45,9 +42,6 @@ uint64_t nw_audio_completed_generation(const NwAudioEngine *engine);
 /* Coherent copy of the latest audio -> UI status snapshot. */
 bool nw_audio_snapshot(const NwAudioEngine *engine, NwAudioSnapshot *out);
 
-void nw_audio_set_midi_sink(NwAudioEngine *engine, NwMidiEventSink sink,
-                            void *user);
-
 /* Metronome. Samples are mono PCM prepared for `sample_rate`; the engine copies
  * them into its own audio-thread-owned storage. `sample_rate` is retained so a
  * brief rate change can be interpolated until the UI supplies new samples. */
@@ -59,7 +53,7 @@ void nw_audio_set_metronome(NwAudioEngine *engine, bool enabled);
 bool nw_audio_metronome(const NwAudioEngine *engine);
 
 /* Renders exactly `frames` stereo frames. JACK calls this from its callback;
- * tests can call it directly on an offline engine. */
+ * offline rendering and bounce call it directly. */
 void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
                      uint32_t frames);
 

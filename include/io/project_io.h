@@ -11,8 +11,8 @@
 namespace nw {
 
 struct SaveOptions {
-    /* 0 means "use the current time". Tests pass a fixed value so clip WAV
-     * names and the saved JSON stay deterministic. */
+    /* 0 means "use the current time"; a fixed value yields deterministic
+     * clip WAV names and saved JSON. */
     std::time_t timestamp = 0;
     bool write_audio = true;
 };

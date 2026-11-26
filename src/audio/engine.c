@@ -113,9 +113,6 @@ struct NwAudioEngine {
     double metronome_tick_cursor;
     double metronome_tock_cursor;
 
-    NwMidiEventSink midi_sink;
-    void *midi_user;
-
     float track_l[NW_AUDIO_MAX_RENDER_FRAMES];
     float track_r[NW_AUDIO_MAX_RENDER_FRAMES];
     float preview_l[NW_AUDIO_MAX_RENDER_FRAMES];
@@ -733,8 +730,8 @@ static void process_commands(NwAudioEngine *engine) {
         case NW_AUDIO_CMD_PUBLISH_CLIP:
         case NW_AUDIO_CMD_REMOVE_CLIP:
         case NW_AUDIO_CMD_SET_FX_ENABLED:
-            /* FX enable/disable is owned by immutable snapshots in this
-             * phase; accepted but intentionally a no-op. */
+            /* FX enable/disable is owned by immutable snapshots; accepted
+             * here but intentionally a no-op. */
             break;
         case NW_AUDIO_CMD_SET_FX_PORT: {
             /* RT-safe per-port parameter tweak: update the live plugin
@@ -799,19 +796,8 @@ static void publish_status(NwAudioEngine *engine, const NwRtProject *project,
                           memory_order_release);
 }
 
-static void dispatch_to_sink(NwAudioEngine *engine, NwMidiBatch *batch) {
-    nw_midi_batch_sort(batch);
-    if (engine->midi_sink) {
-        for (uint32_t i = 0; i < batch->count; ++i) {
-            const NwMidiEvent *event = &batch->events[i];
-            engine->midi_sink(engine->midi_user, event->frame, event->status,
-                              event->pitch, event->velocity);
-        }
-    }
-}
-
 static void dispatch_batch(NwAudioEngine *engine) {
-    dispatch_to_sink(engine, &engine->batch);
+    nw_midi_batch_sort(&engine->batch);
     engine->batch.count = 0;
 }
 
@@ -975,7 +961,7 @@ static void render_range(NwAudioEngine *engine, const NwRtProject *project,
             }
         }
 
-        dispatch_to_sink(engine, &notes);
+        nw_midi_batch_sort(&notes);
 
         if (track->fx.process) {
             /* MIDI events are timestamped relative to the whole
@@ -1078,7 +1064,7 @@ static void render_preview_segment(NwAudioEngine *engine,
     view.midi = clip->midi;
     nw_midi_collect(&view, range_start, frames, tempo, rate,
                     &engine->preview_held, absolute_offset, &events);
-    dispatch_to_sink(engine, &events);
+    nw_midi_batch_sort(&events);
 
     if (track->fx.process) {
         NwMidiBatch fx_events;
@@ -1225,7 +1211,7 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
         NwMidiBatch batch;
         nw_midi_batch_clear(&batch);
         nw_midi_emit_panic(&batch, event_offset);
-        dispatch_to_sink(engine, &batch);
+        nw_midi_batch_sort(&batch);
         engine->preview_panic_pending = false;
     }
 
@@ -1380,7 +1366,7 @@ static void start_jack(NwAudioEngine *engine) {
 }
 #endif
 
-static NwAudioEngine *create_engine(bool allow_jack, bool warn_on_fallback) {
+static NwAudioEngine *create_engine(bool allow_jack) {
     NwAudioEngine *engine = calloc(1, sizeof(*engine));
     if (!engine) return NULL;
 
@@ -1417,18 +1403,15 @@ static NwAudioEngine *create_engine(bool allow_jack, bool warn_on_fallback) {
     (void)allow_jack;
 #endif
 
-    if (!engine->using_jack && warn_on_fallback) {
-        fprintf(stderr, "JACK unavailable; using manual render backend\n");
-    }
     return engine;
 }
 
 NwAudioEngine *nw_audio_create(void) {
-    return create_engine(true, true);
+    return create_engine(true);
 }
 
 NwAudioEngine *nw_audio_create_offline(void) {
-    return create_engine(false, false);
+    return create_engine(false);
 }
 
 void nw_audio_destroy(NwAudioEngine *engine) {
@@ -1523,13 +1506,6 @@ bool nw_audio_snapshot(const NwAudioEngine *engine, NwAudioSnapshot *out) {
                                      memory_order_acquire);
     } while (before != after || (after & 1u));
     return true;
-}
-
-void nw_audio_set_midi_sink(NwAudioEngine *engine, NwMidiEventSink sink,
-                            void *user) {
-    if (!engine) return;
-    engine->midi_sink = sink;
-    engine->midi_user = user;
 }
 
 bool nw_audio_set_metronome_samples(NwAudioEngine *engine,
@@ -1858,15 +1834,9 @@ bool nw_audio_set_track_input(NwAudioEngine *engine, uint64_t track_id,
 
     jack_port_t *source = jack_port_by_name(engine->jack_client,
                                             source_port_name);
-    if (!source) {
-        fprintf(stderr, "JACK input source not found: %s\n",
-                source_port_name);
-        return false;
-    }
+    if (!source) return false;
     if (jack_connect(engine->jack_client, source_port_name,
                      jack_port_name(port)) != 0) {
-        fprintf(stderr, "Could not connect JACK input %s\n",
-                source_port_name);
         return false;
     }
 #else

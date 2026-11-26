@@ -298,11 +298,6 @@ bool AudioBridge::publish(const ProjectModel &project, std::string *error) {
     return true;
 }
 
-NwFxRuntime *AudioBridge::fx_runtime(uint64_t track_id) const {
-    const auto it = fx_cache_.find(track_id);
-    return it == fx_cache_.end() ? nullptr : it->second.runtime.get();
-}
-
 void AudioBridge::reclaim() {
     if (!engine_) return;
     const uint64_t completed = nw_audio_completed_generation(engine_);
