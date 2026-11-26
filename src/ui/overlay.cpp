@@ -137,7 +137,7 @@ void draw_clock(Renderer &renderer, const Rect &box, double loop_time,
                   minutes, seconds, millis);
 
     const char *reference = "00:00.000";
-    const FontId font = FontId::Large;
+    const FontId font = FontId::MonoClock;
     /* The legacy clock lays each character in an integer-width slot from
      * the same reference reading, then centres the block in the box. */
     float slots[16] = {};
@@ -148,7 +148,7 @@ void draw_clock(Renderer &renderer, const Rect &box, double loop_time,
         total_width += slots[i];
     }
 
-    renderer.rectf(box, kThemeBgDark);
+    renderer.rectf(box, kThemeClockBg);
 
     const float text_y =
         box.y + (box.h - renderer.text_height(font)) * 0.5f;
@@ -157,14 +157,14 @@ void draw_clock(Renderer &renderer, const Rect &box, double loop_time,
         const char text[2] = {clock_buf[i], '\0'};
         const float glyph_w = char_width(renderer, clock_buf[i], font);
         renderer.text(x + std::floor((slots[i] - glyph_w) * 0.5f),
-                      text_y, text, kThemeAccentLight, font);
+                      text_y, text, kThemeClockText, font);
         x += slots[i];
     }
 
     if (box.w > 190.0f) {
         renderer.text(box.x + box.w - 38.0f, box.y + box.h - 14.0f,
                       playing ? "PLAY" : "STOP",
-                      playing ? kThemeAccentGreen : kThemeTextDim,
+                      playing ? kThemeClockPlay : kThemeTextDim,
                       FontId::Small);
     }
 }
@@ -247,7 +247,7 @@ void update_meter_state(OverlayState &state, float meter_l, float meter_r,
 } // namespace
 
 Rect transport_clock_rect(const Renderer &renderer, const Layout &layout) {
-    const float text_w = renderer.text_width("00:00.000", FontId::Large);
+    const float text_w = renderer.text_width("00:00.000", FontId::MonoClock);
     const float w = std::max(168.0f, text_w + 32.0f);
     const float h = 40.0f;
     return rect((layout.toolbar.w - w) * 0.5f,

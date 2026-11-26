@@ -44,6 +44,13 @@ inline const Color kThemeButtonActive  = c255(246, 249, 255);
 inline const Color kThemeDropdownBg    = kThemeButton;
 inline const Color kThemeDropdownHover = c255(205, 213, 233);
 inline const Color kThemeDropdownFocus = c255(188, 198, 226);
+/* Transport clock: button-like light face, 80% opaque, with a slightly
+ * lighter dark readout so the smaller monospace digits stay legible. */
+inline const Color kThemeClockBg       = c255(220, 225, 240, 204);
+inline const Color kThemeClockText     = c255(70, 76, 96);
+inline const Color kThemeClockPlay     = c255(24, 128, 66);
+/* Faint fill for the FX rack's chain, parameters and plugin regions. */
+inline const Color kThemeFxRegion      = c255(235, 239, 248, 100);
 
 inline const Color kThemeLane          = c255(136, 148, 180, 60);
 inline const Color kThemeGridMeasure   = c255(128, 139, 166);

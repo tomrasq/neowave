@@ -12,7 +12,7 @@ constexpr int kFxPluginItemWidth = 340;
 constexpr int kFxPluginItemHeight = 26;
 constexpr int kFxPluginItemGap = 5;
 constexpr int kFxPluginItemPitch = kFxPluginItemHeight + kFxPluginItemGap;
-constexpr int kFxPluginPanelPadding = 2;
+constexpr int kFxPluginPanelPadding = 8;
 constexpr int kFxPluginMaxColumns = 3;
 constexpr int kFxPluginVisibleRows = 6;
 

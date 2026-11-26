@@ -786,27 +786,33 @@ void declare_ui(App &app) {
             const float plugins_h = browser_rect.h;
             const float plugins_y = browser_rect.y;
             /* Header, 12px gap, 18px section labels, then an 8px bottom margin
-             * below the labels before the panels start. */
+             * below the labels before the panels start. Regions are kept apart
+             * by a 12px gutter so their faint fills read as separate panels. */
+            constexpr float kRegionGap = 12.0f;
             const float section_label_y = body.y + 42.0f;
             const float top_y = section_label_y + 26.0f;
-            const float panel_h = std::max(60.0f, plugins_y - top_y - 26.0f);
+            /* The plugin section label sits 19.5px above its panel; leave a
+             * full gap between that label and the bottom of the upper panels. */
+            const float panel_h = std::max(
+                60.0f, plugins_y - top_y - 19.5f - kRegionGap);
             const float chain_w = 340.0f;
             const Rect chain_rect = rect(body.x + 4.0f, top_y, chain_w, panel_h);
-            const Rect params_rect = rect(body.x + chain_w + 10.0f, top_y,
-                                          std::max(120.0f, body.w - chain_w - 14.0f),
-                                          panel_h);
+            const Rect params_rect = rect(
+                chain_rect.x + chain_w + kRegionGap, top_y,
+                std::max(120.0f, body.w - 8.0f - chain_w - kRegionGap), panel_h);
             const Rect plugins_rect = rect(body.x + 4.0f, plugins_y,
                                            body.w - 8.0f, plugins_h);
 
-            Widget &chain_bg = ui.button("fx.rack.chain.bg", "", chain_rect);
-            chain_bg.enabled = false;
-            chain_bg.transparent = true;
-            Widget &params_bg = ui.button("fx.rack.params.bg", "", params_rect);
-            params_bg.enabled = false;
-            params_bg.transparent = true;
-            Widget &plugins_bg = ui.button("fx.rack.plugins.bg", "", plugins_rect);
-            plugins_bg.enabled = false;
-            plugins_bg.transparent = true;
+            auto add_region_bg = [&ui](const char *id, Rect r) {
+                Widget &bg = ui.custom(
+                    id, r, [](Renderer &renderer, const Rect &region) {
+                        renderer.rectf(region, kThemeFxRegion);
+                    });
+                bg.enabled = false;
+            };
+            add_region_bg("fx.rack.chain.bg", chain_rect);
+            add_region_bg("fx.rack.params.bg", params_rect);
+            add_region_bg("fx.rack.plugins.bg", plugins_rect);
 
             auto add_dim_label = [&ui](const char *id, const char *text,
                                        Rect label_rect,
@@ -864,8 +870,10 @@ void declare_ui(App &app) {
                     ? app.project.master.selected_fx_index
                     : (selected_track ? selected_track->selected_fx_index : -1);
                 const bool selected = current_index == static_cast<int>(i);
+                /* The ON toggle sits 4px inside the left edge; give the title
+                 * and trailing arrows the same inset on the right. */
                 const Rect name_area = rect(chain_rect.x + 38.0f, row_y,
-                                            chain_rect.w - 112.0f, 24.0f);
+                                            chain_rect.w - 104.0f, 24.0f);
                 const std::string fx_label = fx_plugin_name(app, fx);
                 ui.button(("fx.select." + key).c_str(), fx_label.c_str(),
                           name_area,
@@ -893,11 +901,11 @@ void declare_ui(App &app) {
                               });
                 }
                 ui.icon_button(("fx.up." + key).c_str(), IconId::ArrowUp,
-                               rect(chain_rect.x + chain_rect.w - 70.0f, row_y,
+                               rect(chain_rect.x + chain_rect.w - 62.0f, row_y,
                                     26.0f, 24.0f),
                                [&app, i](Widget &) { move_fx_up(app, static_cast<int>(i)); });
                 ui.icon_button(("fx.remove." + key).c_str(), IconId::Close,
-                               rect(chain_rect.x + chain_rect.w - 38.0f, row_y,
+                               rect(chain_rect.x + chain_rect.w - 30.0f, row_y,
                                     26.0f, 24.0f),
                                [&app, i](Widget &) { remove_fx(app, static_cast<int>(i)); });
             }
@@ -953,12 +961,19 @@ void declare_ui(App &app) {
                     : avail_w;
                 fx_layout_fader_cards(controls, 0, fader_end, 0.0f, fader_area,
                                       kFxFaderGap);
+                /* Start the discrete group at the real end of the fader row
+                 * instead of the reserved fader area, which can leave a large
+                 * empty gutter when there are only a few faders. */
+                float fader_group_right = 0.0f;
+                if (fader_end > 0) {
+                    const FxUiControl &last = controls[fader_end - 1];
+                    fader_group_right = last.x + last.w;
+                }
                 if (has_discrete) {
+                    const float discrete_x = fader_group_right + kFxGroupGap;
                     fx_layout_discrete_controls(
-                        controls, fader_end, controls.size(),
-                        fader_area + kFxGroupGap,
-                        std::max(40.0f, avail_w - fader_area - kFxGroupGap),
-                        kFxControlGap);
+                        controls, fader_end, controls.size(), discrete_x,
+                        std::max(40.0f, avail_w - discrete_x), kFxControlGap);
                 }
 
                 float param_content_h = 0.0f;
@@ -978,11 +993,10 @@ void declare_ui(App &app) {
                     0.0f, std::min(app.fx.param_scroll_target_px,
                                    param_scroll_max));
 
-                /* The legacy panel adds its 6px container padding before the
-                 * 12px cell padding used by the control collector. Its scroll
-                 * offset then shifts all controls inside the panel. */
-                const float origin_x = params_rect.x + 6.0f;
-                const float origin_y = params_rect.y + 6.0f -
+                /* Keep an 8px gutter between the region fill and its controls;
+                 * the scroll offset then shifts them inside the panel. */
+                const float origin_x = params_rect.x + 8.0f;
+                const float origin_y = params_rect.y + 8.0f -
                                        app.fx.param_scroll_px;
                 const std::string id_prefix =
                     "fx.param." +
@@ -1003,7 +1017,8 @@ void declare_ui(App &app) {
                         const float current =
                             port_value_for(*control, control->default_value);
                         const float track_x =
-                            origin_x + item.x + (item.w - kFxFaderWidth) * 0.5f;
+                            origin_x + item.x + (item.w - kFxFaderWidth) * 0.5f -
+                            10.0f;
                         const float track_y =
                             origin_y + item.y + kFxFaderTopMargin;
                         const float track_h =
@@ -1099,9 +1114,12 @@ void declare_ui(App &app) {
                         break;
                     }
                     case FxUiControlKind::File: {
+                        /* Line up with the value labels painted just above the
+                         * faders (track top minus the 17px readout offset). */
+                        const float file_y = origin_y + item.y +
+                                             kFxFaderTopMargin - 17.0f;
                         const Rect box = fx_clip_to_panel(
-                            rect(origin_x + item.x, origin_y + item.y,
-                                 item.w, 28.0f),
+                            rect(origin_x + item.x, file_y, item.w, 28.0f),
                             params_rect);
                         if (box.w <= 0.0f || box.h <= 0.0f) break;
                         /* Truncate the IR file name with 8px side padding so
