@@ -1289,16 +1289,46 @@ FxEntry *selected_fx(App &app) {
 
 void set_fx_port(App &app, FxEntry *fx, const FxControlDesc &control,
                  float value) {
-    if (!fx) return;
+    if (!fx || !app.audio) return;
+    bool found = false;
     for (FxPort &port : fx->ports) {
         if (port.symbol == control.symbol) {
             port.value = value;
-            publish_fx_edit(app);
-            return;
+            found = true;
+            break;
         }
     }
-    fx->ports.push_back({control.symbol, value});
-    publish_fx_edit(app);
+    if (!found) fx->ports.push_back({control.symbol, value});
+
+    app.project.has_unsaved_changes = true;
+
+    /* Locate the control port index. The enumeration order of input control
+     * ports matches the order the runtime bound them to control_values, so
+     * this index addresses the right LV2 port on the audio thread. */
+    uint32_t port_index = static_cast<uint32_t>(-1);
+    if (const FxPluginDesc *desc = fx_plugin_for(app, fx->plugin_uri)) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(desc->controls.size());
+             ++i) {
+            if (desc->controls[i].symbol == control.symbol) {
+                port_index = i;
+                break;
+            }
+        }
+    }
+    if (port_index == static_cast<uint32_t>(-1)) return;
+
+    /* Push the port change to the audio thread via a lock-free command instead
+     * of republishing the whole project snapshot. Republishing would destroy
+     * and recreate the LV2 instance (forcing a convolver IR reload and gapping
+     * the audio on every slider move). The live instance is preserved. */
+    NwAudioCommand command = {};
+    command.kind = NW_AUDIO_CMD_SET_FX_PORT;
+    /* target_id == 0 (kInvalidStableId) names the master FX chain. */
+    command.target_id = app.fx.master ? 0 : app.fx.track;
+    command.payload.fx_port.fx_id = fx->id;
+    command.payload.fx_port.port_index = port_index;
+    command.payload.fx_port.value = value;
+    nw_audio_enqueue_command(app.audio, &command);
 }
 
 void set_track_mix(App &app, StableId track_id, const TrackMix &mix) {

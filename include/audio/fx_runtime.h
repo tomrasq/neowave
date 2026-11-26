@@ -77,6 +77,12 @@ bool nw_fx_runtime_handles_midi(const NwFxRuntime *runtime);
 /* Diagnostic count of MIDI events delivered to plugin atom inputs. */
 uint64_t nw_fx_runtime_event_count(const NwFxRuntime *runtime);
 
+/* RT-safe. Sets control port `port_index` of the plugin instance identified
+ * by `fx_id` to `value`. No allocation, no locking; safe to call from the
+ * audio thread. Returns false if the fx_id or port_index is not found. */
+bool nw_fx_runtime_set_port(NwFxRuntime *runtime, uint64_t fx_id,
+                            uint32_t port_index, float value);
+
 /* RT-safe. Events carry absolute frame numbers within the current callback.
  * Left/right are the track's scratch buffers and are replaced by plugin output
  * (mono output is duplicated to both channels). */

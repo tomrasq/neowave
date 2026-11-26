@@ -331,6 +331,7 @@ struct NwFxRuntime {
         uint32_t atom_in_port = kNoPort;
         uint32_t atom_out_port = kNoPort;
         uint32_t property_urid = 0;
+        uint64_t id = 0;
         bool is_midi_target = false;
         std::string atom_path;
         /* LV2 worker support: cached worker interface and per-plugin schedule
@@ -587,6 +588,7 @@ extern "C" NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
 
         runtime->plugins.emplace_back();
         NwFxRuntime::Plugin &item = runtime->plugins.back();
+        item.id = entry.id;
         item.atom_path = entry.atom_path ? entry.atom_path : "";
         const std::string property = writable_property_uri(plugin);
         if (!property.empty()) item.property_urid = map_uri(property.c_str());
@@ -723,6 +725,21 @@ extern "C" bool nw_fx_runtime_handles_midi(const NwFxRuntime *runtime) {
 
 extern "C" uint64_t nw_fx_runtime_event_count(const NwFxRuntime *runtime) {
     return runtime ? runtime->delivered_events : 0;
+}
+
+extern "C" bool nw_fx_runtime_set_port(NwFxRuntime *runtime, uint64_t fx_id,
+                                       uint32_t port_index, float value) {
+    if (!runtime) return false;
+    for (NwFxRuntime::Plugin &plugin : runtime->plugins) {
+        if (plugin.id != fx_id) continue;
+        if (port_index >= plugin.control_values.size()) return false;
+        /* control_values is bound directly to the LV2 control port, so a
+         * plain store here is picked up by the next run() on the audio
+         * thread. No allocation, no locking, real-time safe. */
+        plugin.control_values[port_index] = value;
+        return true;
+    }
+    return false;
 }
 
 extern "C" void nw_fx_runtime_process(NwFxRuntime *runtime, float *left,

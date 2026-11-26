@@ -1,6 +1,7 @@
 #include "audio/engine.h"
 
 #include "audio/midi_core.h"
+#include "audio/fx_runtime.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -732,10 +733,35 @@ static void process_commands(NwAudioEngine *engine) {
         case NW_AUDIO_CMD_PUBLISH_CLIP:
         case NW_AUDIO_CMD_REMOVE_CLIP:
         case NW_AUDIO_CMD_SET_FX_ENABLED:
-        case NW_AUDIO_CMD_SET_FX_PORT:
-            /* Clip data and FX state are owned by immutable snapshots in this
-             * phase; these commands are accepted but intentionally no-ops. */
+            /* FX enable/disable is owned by immutable snapshots in this
+             * phase; accepted but intentionally a no-op. */
             break;
+        case NW_AUDIO_CMD_SET_FX_PORT: {
+            /* RT-safe per-port parameter tweak: update the live plugin
+             * instance's control value without recreating the LV2 instance
+             * (which would reload the convolver IR and gap the audio).
+             * target_id == 0 means the master FX chain; otherwise it names
+             * the owning track. */
+            const NwRtProject *project = current_project(engine);
+            if (!project) break;
+            NwFxRuntime *target = NULL;
+            if (command.target_id == 0) {
+                target = project->master_fx.runtime;
+            } else {
+                for (uint32_t t = 0; t < project->track_count &&
+                                         t < NW_AUDIO_MAX_TRACKS; ++t) {
+                    if (project->tracks[t].id != command.target_id) continue;
+                    target = project->tracks[t].fx.runtime;
+                    break;
+                }
+            }
+            if (target) {
+                nw_fx_runtime_set_port(target, command.payload.fx_port.fx_id,
+                                       command.payload.fx_port.port_index,
+                                       command.payload.fx_port.value);
+            }
+            break;
+        }
         case NW_AUDIO_CMD_NONE:
         default:
             break;
