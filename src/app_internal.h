@@ -156,6 +156,8 @@ struct App {
     double last_time = 0.0;
     bool prev_mouse_down = false;
     bool ui_click_consumed = false;
+    /* Set by GLFW callbacks during glfwPollEvents(); consumed by the frame loop. */
+    bool ui_events_pending = false;
     bool static_dirty = true;
 
     /* Display clock: extrapolate between audio snapshot publications so the
