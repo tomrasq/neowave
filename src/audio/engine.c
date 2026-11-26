@@ -149,6 +149,18 @@ static const NwRtProject *current_project(const NwAudioEngine *engine) {
         &engine->current_project, memory_order_acquire);
 }
 
+/* Clear FX DSP history on a transport jump. Stateful plugins (convolver,
+ * chorus) keep delay/partition buffers that still hold audio from before the
+ * seek; without this they ring that audio out over the new position. */
+static void reset_fx_history(const NwAudioEngine *engine) {
+    const NwRtProject *project = current_project(engine);
+    if (!project) return;
+    for (uint32_t t = 0; t < project->track_count && t < NW_AUDIO_MAX_TRACKS; ++t) {
+        nw_fx_runtime_reset(project->tracks[t].fx.runtime);
+    }
+    nw_fx_runtime_reset(project->master_fx.runtime);
+}
+
 static uint32_t effective_rate(const NwAudioEngine *engine,
                                const NwRtProject *project) {
     const uint32_t rate = atomic_load_explicit(&engine->sample_rate,
@@ -631,6 +643,7 @@ static void process_commands(NwAudioEngine *engine) {
                                                            current_project(engine))),
                 memory_order_relaxed);
             reset_held_voices(engine);
+            reset_fx_history(engine);
             engine->midi_reset_pending = true;
             resync_metronome_at(
                 engine, current_project(engine),

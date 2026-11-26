@@ -82,6 +82,12 @@ bool nw_fx_runtime_handles_midi(const NwFxRuntime *runtime);
 bool nw_fx_runtime_set_port(NwFxRuntime *runtime, uint64_t fx_id,
                             uint32_t port_index, float value);
 
+/* RT-safe for the host's own plugins. Re-invokes each instance's LV2
+ * activate() callback, which clears DSP history (convolver partition history,
+ * chorus delay lines, etc.). Used on transport seeks so audio from before the
+ * jump cannot ring out over the new position. No allocation or locking. */
+void nw_fx_runtime_reset(NwFxRuntime *runtime);
+
 /* RT-safe. Events carry absolute frame numbers within the current callback.
  * Left/right are the bus scratch buffers and are replaced by plugin output.
  * Mono plugins on a track duplicate their output to both channels; on a stereo
