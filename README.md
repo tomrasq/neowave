@@ -19,8 +19,8 @@ compatibility and renders it through a lock-free audio snapshot bridge.
 - Tempo-synced beat grid, smooth scroll/zoom, metronome, stereo meters and
   stereo pan/volume per track. Mono master FX use a dual-mono instance pair so
   track panning survives them.
-- Right-hand file browser with an editable path bar; double-click a WAV file to
-  insert it as a clip on the selected track.
+- Right-hand file browser with an editable path bar and persistent bookmarks;
+  double-click a WAV file to insert it as a clip on the selected track.
 - Project save/load (`<name>.nw/` folder: `project.json` plus one WAV per clip),
   recent projects and 24-bit stereo mixdown export.
 
@@ -44,7 +44,8 @@ The executable opens at 1680x940 with an empty project. It resizes down to
 640x360 and rebuilds the cached arrangement layer on resize. Fonts, icons and
 metronome samples are found through `NW_ASSET_DIR`, the compiled-in asset path,
 or an `assets/` directory next to the executable; the process working directory
-does not matter.
+does not matter. File-browser bookmarks are stored in
+`~/.config/neowave/settings.ini` and are created on first use.
 
 ## Shortcuts
 
@@ -80,8 +81,8 @@ include/model/    typed project and arrangement models
 src/model/        model helpers and static arrangement scene
 include/editor/   arrangement editor and piano-roll editor APIs
 src/editor/       selection, commands, history, clipboard, note editing
-include/io/       WAV and versioned project I/O
-src/io/           WAV reader/writer and project JSON loader/saver
+include/io/       WAV, project and settings I/O
+src/io/           WAV, project JSON and settings loader/saver
 include/render/   renderer, FBO cache, asset lookup
 src/render/       batched GL renderer, text, FBO cache, asset resolution
 include/ui/       retained UI, layout, theme, overlay, scroll helpers

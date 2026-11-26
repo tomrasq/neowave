@@ -31,6 +31,128 @@ void refresh_file_entries(App &app) {
     fb.typed_path = fb.path;
 }
 
+namespace {
+
+std::string normalized_bookmark_path(const std::string &path) {
+    if (path.empty()) return path;
+    std::error_code ec;
+    fs::path candidate = fs::absolute(fs::path(path), ec);
+    if (ec) return path;
+    candidate = fs::weakly_canonical(candidate, ec);
+    if (ec) candidate = candidate.lexically_normal();
+    return candidate.string();
+}
+
+void persist_bookmarks(const FileBrowserState &fb) {
+    std::vector<std::string> paths;
+    paths.reserve(fb.bookmarks.size());
+    for (const FileEntry &entry : fb.bookmarks) paths.push_back(entry.path);
+    save_file_bookmarks(paths);
+}
+
+void rebuild_bookmark_index(FileBrowserState &fb) {
+    fb.bookmark_paths.clear();
+    fb.bookmark_paths.reserve(fb.bookmarks.size());
+    for (const FileEntry &entry : fb.bookmarks) {
+        fb.bookmark_paths.insert(entry.path);
+    }
+}
+
+} // namespace
+
+void load_file_bookmarks(App &app) {
+    FileBrowserState &fb = app.files;
+    fb.bookmarks.clear();
+    for (const std::string &stored : load_file_bookmarks()) {
+        if (fb.bookmarks.size() >= 64) break;
+        const std::string path = normalized_bookmark_path(stored);
+        if (path.empty()) continue;
+        bool duplicate = false;
+        for (const FileEntry &entry : fb.bookmarks) {
+            if (entry.path == path) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        std::error_code ec;
+        const bool is_dir = fs::is_directory(fs::path(path), ec);
+        std::string name = fs::path(path).filename().string();
+        if (name.empty()) name = path;
+        fb.bookmarks.push_back({name, path, is_dir});
+    }
+    rebuild_bookmark_index(fb);
+}
+
+FileBrowserLayout file_browser_layout(const Rect &panel,
+                                      std::size_t bookmark_count) {
+    constexpr float kRowH = 22.0f;
+    constexpr float kPad = 12.0f;
+    constexpr std::size_t kMaxVisible = 6;
+
+    const std::size_t rows = bookmark_count == 0
+        ? 1
+        : std::min(bookmark_count, kMaxVisible);
+    FileBrowserLayout layout;
+    layout.bookmarks = rect(panel.x + 4.0f, panel.y + 36.0f,
+                            panel.w - 8.0f,
+                            static_cast<float>(rows) * kRowH);
+    layout.separator = rect(panel.x + 4.0f,
+                            layout.bookmarks.y + layout.bookmarks.h + kPad,
+                            panel.w - 8.0f, 1.0f);
+    const float files_y = layout.separator.y + 1.0f + kPad;
+    layout.footer = rect(panel.x + 4.0f, panel.y + panel.h - 22.0f,
+                         panel.w - 8.0f, 18.0f);
+    layout.files = rect(panel.x + 4.0f, files_y, panel.w - 8.0f,
+                        std::max(40.0f, layout.footer.y - files_y - 4.0f));
+    return layout;
+}
+
+bool is_file_bookmarked(const App &app, const std::string &path) {
+    return app.files.bookmark_paths.count(path) != 0;
+}
+
+void toggle_file_bookmark(App &app, const FileEntry &entry) {
+    FileBrowserState &fb = app.files;
+    const std::string path = normalized_bookmark_path(entry.path);
+    if (path.empty()) return;
+    for (std::size_t i = 0; i < fb.bookmarks.size(); ++i) {
+        if (fb.bookmarks[i].path != path) continue;
+        fb.bookmarks.erase(fb.bookmarks.begin() +
+                           static_cast<std::ptrdiff_t>(i));
+        rebuild_bookmark_index(fb);
+        fb.status = "Removed bookmark: " + entry.name;
+        persist_bookmarks(fb);
+        return;
+    }
+    if (fb.bookmarks.size() >= 64) {
+        fb.status = "Bookmark limit reached";
+        return;
+    }
+    fb.bookmarks.push_back({entry.name, path, entry.is_dir});
+    rebuild_bookmark_index(fb);
+    fb.status = "Bookmarked " + entry.name;
+    persist_bookmarks(fb);
+}
+
+void remove_file_bookmark(App &app, std::size_t index) {
+    FileBrowserState &fb = app.files;
+    if (index >= fb.bookmarks.size()) return;
+    const std::string name = fb.bookmarks[index].name;
+    fb.bookmarks.erase(fb.bookmarks.begin() +
+                        static_cast<std::ptrdiff_t>(index));
+    rebuild_bookmark_index(fb);
+    fb.status = "Removed bookmark: " + name;
+    persist_bookmarks(fb);
+}
+
+void activate_file_bookmark(App &app, const FileEntry &entry) {
+    FileEntry target = entry;
+    std::error_code ec;
+    target.is_dir = fs::is_directory(fs::path(entry.path), ec);
+    activate_file_entry(app, target);
+}
+
 void toggle_file_browser(App &app, bool chooser, bool chooser_master,
                          StableId chooser_track, int chooser_fx_index) {
     FileBrowserState &fb = app.files;
@@ -150,6 +272,35 @@ void handle_file_browser_press(App &app, float x, float y, double now) {
         app.ui_click_consumed = true;
     }
     if (app.midi && app.midi->is_open()) return;
+
+    const FileBrowserLayout layout =
+        file_browser_layout(app.layout.file_browser, app.files.bookmarks.size());
+    if (point_in(layout.bookmarks, x, y)) {
+        const int trailing = app.ui.list_trailing_at(
+            "file.browser.bookmarks", x, y);
+        if (trailing >= 0) {
+            remove_file_bookmark(app, static_cast<std::size_t>(trailing));
+            return;
+        }
+        const int bookmark = app.ui.list_row_at(
+            "file.browser.bookmarks", x, y);
+        if (bookmark >= 0 &&
+            static_cast<std::size_t>(bookmark) < app.files.bookmarks.size()) {
+            activate_file_bookmark(
+                app, app.files.bookmarks[static_cast<std::size_t>(bookmark)]);
+            return;
+        }
+    }
+
+    if (point_in(layout.files, x, y)) {
+        const int trailing = app.ui.list_trailing_at("file.browser.list", x, y);
+        if (trailing >= 0 &&
+            static_cast<std::size_t>(trailing) < app.files.entries.size()) {
+            toggle_file_bookmark(
+                app, app.files.entries[static_cast<std::size_t>(trailing)]);
+            return;
+        }
+    }
 
     const int row = app.ui.list_row_at("file.browser.list", x, y);
     if (row < 0 || static_cast<std::size_t>(row) >= app.files.entries.size()) {

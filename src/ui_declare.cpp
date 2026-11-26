@@ -666,10 +666,47 @@ void declare_ui(App &app) {
                            app.files.chooser = false;
                        });
 
+        const FileBrowserLayout layout =
+            file_browser_layout(panel, app.files.bookmarks.size());
+
+        std::vector<std::string> bookmark_names;
+        std::vector<IconId> bookmark_icons;
+        std::vector<ListTrailingIcon> bookmark_trailing;
+        std::vector<bool> bookmark_trailing_always;
+        bookmark_names.reserve(app.files.bookmarks.size());
+        bookmark_icons.reserve(app.files.bookmarks.size());
+        bookmark_trailing.reserve(app.files.bookmarks.size());
+        bookmark_trailing_always.reserve(app.files.bookmarks.size());
+        for (const FileEntry &entry : app.files.bookmarks) {
+            bookmark_names.push_back(entry.name);
+            bookmark_icons.push_back(
+                entry.is_dir ? IconId::Folder
+                             : (has_wav_extension(entry.name) ? IconId::Wave
+                                                              : IconId::File));
+            bookmark_trailing.push_back(ListTrailingIcon::Close);
+            bookmark_trailing_always.push_back(false);
+        }
+        if (bookmark_names.empty()) bookmark_names.push_back("(no bookmarks)");
+        ui.list("file.browser.bookmarks", bookmark_names, bookmark_icons,
+                bookmark_trailing, bookmark_trailing_always, -1,
+                layout.bookmarks);
+        if (Widget *widget = ui.find("file.browser.bookmarks")) {
+            if (app.files.bookmarks.empty()) widget->enabled = false;
+        }
+
+        ui.custom("file.browser.separator", layout.separator,
+                  [](Renderer &renderer, const Rect &r) {
+                      renderer.rectf(r, kThemeBgBorder);
+                  });
+
         std::vector<std::string> names;
         std::vector<IconId> icons;
+        std::vector<ListTrailingIcon> trailing;
+        std::vector<bool> trailing_always;
         names.reserve(app.files.entries.size());
         icons.reserve(app.files.entries.size());
+        trailing.reserve(app.files.entries.size());
+        trailing_always.reserve(app.files.entries.size());
         int selected_index = -1;
         for (std::size_t i = 0; i < app.files.entries.size(); ++i) {
             const FileEntry &entry = app.files.entries[i];
@@ -678,22 +715,23 @@ void declare_ui(App &app) {
                                 ? IconId::Folder
                                 : (has_wav_extension(entry.name) ? IconId::Wave
                                                                  : IconId::File));
+            const bool bookmarked = is_file_bookmarked(app, entry.path);
+            trailing.push_back(bookmarked ? ListTrailingIcon::StarActive
+                                          : ListTrailingIcon::Star);
+            trailing_always.push_back(bookmarked);
             if (entry.path == app.files.selected) {
                 selected_index = static_cast<int>(i);
             }
         }
         if (names.empty()) names.push_back("(empty folder)");
-        ui.list("file.browser.list", names, icons, selected_index,
-                rect(panel.x + 4.0f, panel.y + 36.0f,
-                     panel.w - 8.0f, std::max(40.0f, panel.h - 62.0f)));
+        ui.list("file.browser.list", names, icons, trailing, trailing_always,
+                selected_index, layout.files);
 
         const char *footer = app.files.status.empty()
             ? (app.files.chooser ? "Double-click a file to select"
                                  : "Double-click a .wav to insert")
             : app.files.status.c_str();
-        ui.button("file.browser.status", footer,
-                  rect(panel.x + 4.0f, panel.y + panel.h - 22.0f,
-                       panel.w - 8.0f, 18.0f));
+        ui.button("file.browser.status", footer, layout.footer);
         if (Widget *widget = ui.find("file.browser.status")) widget->enabled = false;
         if (app.files.focus_path_pending) {
             ui.focus("file.browser.path");
