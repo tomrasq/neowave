@@ -8,6 +8,7 @@ void mouse_button_callback(GLFWwindow *window, int button, int action,
     (void)mods;
     App *app = app_from_window(window);
     if (!app) return;
+    app->ui_events_pending = true;
 
     if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
         float x = 0.0f;
@@ -166,6 +167,7 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
 
     App *app = app_from_window(window);
     if (!app || !app->audio || !app->editor) return;
+    app->ui_events_pending = true;
     const bool alt = (mods & GLFW_MOD_ALT) != 0;
 
     /* The MIDI editor owns keys while open. Text editing remains delegated to
@@ -225,6 +227,7 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
 void char_callback(GLFWwindow *window, unsigned int codepoint) {
     App *app = app_from_window(window);
     if (!app) return;
+    app->ui_events_pending = true;
     if (codepoint > 127) return;
     const char text[2] = {static_cast<char>(codepoint), '\0'};
     app->ui.text_event(text);
@@ -233,6 +236,7 @@ void char_callback(GLFWwindow *window, unsigned int codepoint) {
 void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     App *app = app_from_window(window);
     if (!app) return;
+    app->ui_events_pending = true;
 
     float fx = 0.0f;
     float fy = 0.0f;
