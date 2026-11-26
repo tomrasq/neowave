@@ -789,6 +789,18 @@ extern "C" bool nw_fx_runtime_set_port(NwFxRuntime *runtime, uint64_t fx_id,
     return false;
 }
 
+extern "C" void nw_fx_runtime_reset(NwFxRuntime *runtime) {
+    if (!runtime) return;
+    for (NwFxRuntime::Plugin &plugin : runtime->plugins) {
+        /* activate() is where the host's plugins clear their DSP history
+         * (convolver partitions/FIFOs, chorus delay lines). Re-invoking it
+         * here is allocation-free for those plugins and safe from the audio
+         * thread because run() is not executing concurrently. */
+        lilv_instance_activate(plugin.instance);
+        if (plugin.instance_r) lilv_instance_activate(plugin.instance_r);
+    }
+}
+
 extern "C" void nw_fx_runtime_process(NwFxRuntime *runtime, float *left,
                                       float *right, uint32_t frames,
                                       const NwMidiEvent *events,
