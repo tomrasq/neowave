@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
     bind_ui_shortcuts(app);
     load_fx_plugins(app);
     refresh_recent_projects(app);
+    load_file_bookmarks(app);
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
@@ -226,6 +227,17 @@ int main(int argc, char **argv) {
             declare_ui(app);
             app.ui.end();
             if (app.ui.ui_dirty()) ui_dirty_pending = true;
+            if (app.files.open != last_files_open) {
+                /* The browser toggle runs inside UI::process_events(), after
+                 * declare_ui() already built this frame's widgets. Re-declare
+                 * with input disabled so the new panel exists before rendering;
+                 * otherwise last_files_open advances on a frame that never drew
+                 * the browser and it stays hidden until the next mouse move. */
+                app.ui.begin(frame_x, frame_y, false, false, false);
+                declare_ui(app);
+                app.ui.end();
+                ui_dirty_pending = true;
+            }
 
             if (app.midi && app.midi->is_open()) {
                 if (was_velocity_focused && !midi_velocity_focused(app)) {
@@ -292,7 +304,11 @@ int main(int argc, char **argv) {
             std::fabs(app.fx.param_scroll_px - last_param_scroll_px) > 0.01f ||
             std::fabs(app.fx.plugin_scroll_px - last_plugin_scroll_px) > 0.01f;
 
-        if (!needs_frame || now < next_present_time) {
+        /* Render immediately when the UI changed this frame, even if the 60fps
+         * presentation cap hasn't elapsed. Otherwise a click that toggles UI
+         * state (e.g. opening the file browser) waits for the next tick and
+         * only appears after the user moves the mouse. */
+        if (!needs_frame || (now < next_present_time && !ui_dirty_pending)) {
             const double wake_time = needs_frame ? next_present_time
                                                  : now + kIdlePollInterval;
             if (wake_time > now) {

@@ -94,6 +94,15 @@ struct UiInput {
     int mods = 0;
 };
 
+/* Small right-hand glyph used by list rows. Star glyphs are drawn with line
+ * primitives so they do not need a new atlas entry. */
+enum class ListTrailingIcon {
+    None,
+    Star,
+    StarActive,
+    Close,
+};
+
 struct Widget {
     std::string id;
     std::string label;
@@ -148,6 +157,8 @@ struct Widget {
     /* Optional per-row icons. Empty means plain text; otherwise the vector
      * must match items so list rows can render file/folder glyphs. */
     std::vector<IconId> item_icons;
+    std::vector<ListTrailingIcon> item_trailing_icons;
+    std::vector<bool> item_trailing_always;
     int selected_item = -1;
     bool vertical = false;
     float scroll_min = 0.0f;
@@ -212,6 +223,11 @@ public:
     Widget &list(const char *id, const std::vector<std::string> &items,
                  const std::vector<IconId> &icons, int selected, Rect r,
                  std::function<void(Widget &)> on_change = {});
+    Widget &list(const char *id, const std::vector<std::string> &items,
+                 const std::vector<IconId> &icons,
+                 const std::vector<ListTrailingIcon> &trailing,
+                 const std::vector<bool> &trailing_always, int selected,
+                 Rect r, std::function<void(Widget &)> on_change = {});
     Widget &menu(const char *id, const char *label, Rect r,
                  const char *popup_id,
                  std::function<void(Widget &)> on_change = {});
@@ -232,6 +248,8 @@ public:
     int list_scroll(const char *id) const;
     /* Returns the visible/scrolled list row under a point, or -1. */
     int list_row_at(const char *id, float x, float y) const;
+    /* Returns the row whose trailing glyph is under a point, or -1. */
+    int list_trailing_at(const char *id, float x, float y) const;
     void set_radio_selected(const char *group, int selected);
     int radio_selected(const char *group) const;
 

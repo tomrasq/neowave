@@ -27,6 +27,7 @@ COMMON_CPP_SOURCES := \
 	src/model/project.cpp \
 	src/io/wav.cpp \
 	src/io/project_io.cpp \
+	src/io/app_settings.cpp \
 	src/audio/click_samples.cpp
 
 ENGINE_C_SOURCES := \

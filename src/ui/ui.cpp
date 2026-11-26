@@ -39,6 +39,60 @@ bool same_rect(const Rect &a, const Rect &b) {
     return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
 }
 
+/* Keep as much of a list label as fits, then append "...". text_width() is
+ * monotonic in prefix length, so the binary search stays cheap for long
+ * filenames. */
+std::string ellipsize(const Renderer &renderer, const std::string &text,
+                      float max_w) {
+    if (renderer.text_width(text.c_str(), FontId::Small) <= max_w) return text;
+    constexpr char kEllipsis[] = "...";
+    const float ellipsis_w = renderer.text_width(kEllipsis, FontId::Small);
+    if (max_w <= ellipsis_w) return kEllipsis;
+    std::size_t low = 0;
+    std::size_t high = text.size();
+    while (low < high) {
+        const std::size_t mid = low + (high - low + 1) / 2;
+        if (renderer.text_width((text.substr(0, mid) + kEllipsis).c_str(),
+                                FontId::Small) <= max_w) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if (low == 0) return kEllipsis;
+    return text.substr(0, low) + kEllipsis;
+}
+
+/* Five-point star drawn from primitives; this keeps the icon atlas untouched. */
+void draw_star(Renderer &renderer, const Rect &box, Color c, bool filled) {
+    const float cx = box.x + box.w * 0.5f;
+    const float cy = box.y + box.h * 0.5f;
+    const float outer = std::min(box.w, box.h) * 0.44f;
+    const float inner = outer * 0.45f;
+    float px[10];
+    float py[10];
+    for (int i = 0; i < 10; ++i) {
+        const float angle = -3.14159265f / 2.0f +
+                            static_cast<float>(i) * 3.14159265f / 5.0f;
+        const float radius = (i % 2 == 0) ? outer : inner;
+        px[i] = cx + std::cos(angle) * radius;
+        py[i] = cy + std::sin(angle) * radius;
+    }
+    if (filled) {
+        for (int i = 0; i < 10; i += 2) {
+            renderer.line(cx, cy, px[i], py[i], 2.0f, c);
+        }
+    }
+    for (int i = 0; i < 10; ++i) {
+        const int next = (i + 1) % 10;
+        renderer.line(px[i], py[i], px[next], py[next], 1.5f, c);
+    }
+}
+
+Rect list_trailing_rect(const Rect &r, float y) {
+    return rect(r.x + r.w - 22.0f, y, 18.0f, kListRowHeight);
+}
+
 /* Slider travel is defined in normalized parameter space. For logarithmic
  * FX controls the value is exponential in t, so the inverse log is required
  * to keep the thumb under the pointer; using the linear value range here made
@@ -225,6 +279,8 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->center_text = spec.center_text;
         widget->items = spec.items;
         widget->item_icons = spec.item_icons;
+        widget->item_trailing_icons = spec.item_trailing_icons;
+        widget->item_trailing_always = spec.item_trailing_always;
         widget->vertical = spec.vertical;
         widget->scroll_min = spec.scroll_min;
         widget->scroll_max = spec.scroll_max;
@@ -396,6 +452,17 @@ Widget &UI::list(const char *id, const std::vector<std::string> &items,
     return widget;
 }
 
+Widget &UI::list(const char *id, const std::vector<std::string> &items,
+                 const std::vector<IconId> &icons,
+                 const std::vector<ListTrailingIcon> &trailing,
+                 const std::vector<bool> &trailing_always, int selected,
+                 Rect r, std::function<void(Widget &)> on_change) {
+    Widget &widget = list(id, items, icons, selected, r, std::move(on_change));
+    widget.item_trailing_icons = trailing;
+    widget.item_trailing_always = trailing_always;
+    return widget;
+}
+
 int UI::list_row_at(const char *id, float x, float y) const {
     const Widget *widget = find(id);
     if (!widget || widget->kind != WidgetKind::List ||
@@ -405,6 +472,27 @@ int UI::list_row_at(const char *id, float x, float y) const {
     const int row = widget->list_scroll +
                     static_cast<int>((y - widget->rect.y) / kListRowHeight);
     if (row < 0 || row >= static_cast<int>(widget->items.size())) return -1;
+    return row;
+}
+
+int UI::list_trailing_at(const char *id, float x, float y) const {
+    const Widget *widget = find(id);
+    if (!widget || widget->kind != WidgetKind::List ||
+        widget->item_trailing_icons.size() != widget->items.size() ||
+        !widget_hittable(*widget) || !contains(widget->rect, x, y)) {
+        return -1;
+    }
+    const int row = widget->list_scroll +
+                    static_cast<int>((y - widget->rect.y) / kListRowHeight);
+    if (row < 0 || row >= static_cast<int>(widget->items.size())) return -1;
+    const float row_y = widget->rect.y +
+                        static_cast<float>(row - widget->list_scroll) *
+                            kListRowHeight;
+    if (widget->item_trailing_icons[static_cast<std::size_t>(row)] ==
+            ListTrailingIcon::None ||
+        !contains(list_trailing_rect(widget->rect, row_y), x, y)) {
+        return -1;
+    }
     return row;
 }
 
@@ -1210,12 +1298,15 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
             if (y + row_h > r.y + r.h) break;
             Color row_bg = rgba(0.0f, 0.0f, 0.0f, 0.0f);
             const int row = static_cast<int>(i);
+            bool row_hovered = false;
             if (row == widget.selected_item) row_bg = kThemeDropdownFocus;
             else if (row == pressed_row_ && widget.pressed) row_bg = kThemeDropdownHover;
             else if (widget.hover &&
                      contains(rect(r.x, y, r.w, row_h), mouse_x_, mouse_y_)) {
                 row_bg = kThemeDropdownHover;
             }
+            row_hovered = widget.hover &&
+                          contains(rect(r.x, y, r.w, row_h), mouse_x_, mouse_y_);
             if (row_bg.a > 0.0f) renderer.rectf(rect(r.x + 1.0f, y, r.w - 2.0f, row_h), row_bg);
             float text_x = r.x + 8.0f;
             if (widget.item_icons.size() == widget.items.size()) {
@@ -1227,8 +1318,29 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
                               icon_color);
                 text_x = r.x + 24.0f;
             }
+            const bool has_trailing =
+                widget.item_trailing_icons.size() == widget.items.size() &&
+                widget.item_trailing_icons[i] != ListTrailingIcon::None;
+            const float text_limit =
+                r.x + r.w - 6.0f - text_x - (has_trailing ? 26.0f : 0.0f);
+            const std::string label =
+                ellipsize(renderer, widget.items[i], std::max(0.0f, text_limit));
             renderer.text(text_x, y + (row_h - renderer.text_height()) * 0.5f,
-                          widget.items[i].c_str(), kThemeText, FontId::Small);
+                          label.c_str(), kThemeText, FontId::Small);
+            if (!has_trailing) continue;
+            const bool always =
+                i < widget.item_trailing_always.size() &&
+                widget.item_trailing_always[i];
+            if (!always && !row_hovered) continue;
+            const Rect box = list_trailing_rect(r, y);
+            const ListTrailingIcon trailing = widget.item_trailing_icons[i];
+            if (trailing == ListTrailingIcon::Close) {
+                renderer.icon(IconId::Close, box, kThemeTextDim);
+            } else if (trailing == ListTrailingIcon::StarActive) {
+                draw_star(renderer, box, kThemeAccentBlue, true);
+            } else {
+                draw_star(renderer, box, kThemeTextDim, false);
+            }
         }
         renderer.clear_scissor();
         break;

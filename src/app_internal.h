@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "audio/project_bridge.h"
 #include "editor/editor.h"
 #include "editor/midi_editor.h"
+#include "io/app_settings.h"
 #include "io/project_io.h"
 #include "io/wav.h"
 #include "model/arrangement.h"
@@ -91,6 +93,10 @@ struct FileBrowserState {
     std::string path;
     std::string typed_path;
     std::vector<FileEntry> entries;
+    std::vector<FileEntry> bookmarks;
+    /* Bookmark paths are normalized once when loaded or changed. The UI only
+     * performs set lookups against this index while drawing file rows. */
+    std::unordered_set<std::string> bookmark_paths;
     std::string selected;
     std::string status;
     double last_click_time = 0.0;
@@ -100,6 +106,13 @@ struct FileBrowserState {
     bool chooser_master = false;
     StableId chooser_track = kInvalidStableId;
     int chooser_fx_index = -1;
+};
+
+struct FileBrowserLayout {
+    Rect bookmarks{};
+    Rect separator{};
+    Rect files{};
+    Rect footer{};
 };
 
 struct FxUiState {
@@ -364,6 +377,19 @@ void add_track_now(App &app);
 void delete_track_now(App &app, StableId track_id);
 
 void refresh_file_entries(App &app);
+
+void load_file_bookmarks(App &app);
+
+FileBrowserLayout file_browser_layout(const Rect &panel,
+                                      std::size_t bookmark_count);
+
+bool is_file_bookmarked(const App &app, const std::string &path);
+
+void toggle_file_bookmark(App &app, const FileEntry &entry);
+
+void remove_file_bookmark(App &app, std::size_t index);
+
+void activate_file_bookmark(App &app, const FileEntry &entry);
 
 void toggle_file_browser(App &app, bool chooser = false,
                          bool chooser_master = false,
