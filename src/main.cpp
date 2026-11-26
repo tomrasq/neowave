@@ -181,6 +181,10 @@ int main(int argc, char **argv) {
             (app.midi && app.midi->preview_on()) || fx_easing;
 
         if (process_ui) {
+            /* Key/char callbacks mutate the focused text field before the next
+             * begin() clears UI::any_changed_. Remember the event here so the
+             * edited text and caret are presented without needing mouse motion. */
+            if (app.ui_events_pending) ui_dirty_pending = true;
             app.ui_events_pending = false;
 
             if (app.midi && app.midi->is_open()) {

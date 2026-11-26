@@ -293,8 +293,14 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         if (reset_value) {
             widget->value_bool = spec.value_bool;
             widget->value = spec.value;
+            /* Text fields re-declare every frame from the app's buffer. Keep
+             * the caret where the user moved it when the text did not change;
+             * only reset to the declared position on an actual text edit. */
+            const bool keep_caret =
+                widget->kind == WidgetKind::TextField &&
+                widget->text == spec.text;
             widget->text = spec.text;
-            widget->cursor = spec.cursor;
+            if (!keep_caret) widget->cursor = spec.cursor;
             widget->activation = spec.activation;
             widget->selected_item = spec.selected_item;
         }

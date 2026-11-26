@@ -256,6 +256,80 @@ bool write_wav_float(const std::string &path,
                            channels, sample_rate, error);
 }
 
+bool write_wav_pcm24(const std::string &path, const float *interleaved,
+                     std::size_t frame_count, int channels, int sample_rate,
+                     std::string *error) {
+    if (!interleaved && frame_count > 0) {
+        return set_error(error, "null WAV sample data");
+    }
+    if (channels <= 0 || sample_rate <= 0) {
+        return set_error(error, "invalid WAV format");
+    }
+
+    const std::uint64_t total_samples =
+        static_cast<std::uint64_t>(frame_count) * static_cast<std::uint64_t>(channels);
+    const std::uint64_t data_size_u64 = total_samples * 3u;
+    /* Header is 4 ("WAVE") + two 8-byte chunks + 40-byte fmt body. */
+    if (data_size_u64 > std::numeric_limits<std::uint32_t>::max() - 60) {
+        return set_error(error, "WAV file too large");
+    }
+
+    const std::uint32_t data_size = static_cast<std::uint32_t>(data_size_u64);
+    const std::uint32_t file_size = 60 + data_size;
+    const std::uint16_t block_align = static_cast<std::uint16_t>(channels * 3);
+    const std::uint32_t byte_rate =
+        static_cast<std::uint32_t>(sample_rate) * block_align;
+    const std::uint32_t channel_mask = channels == 1 ? 0x4u : 0x3u;
+    /* PCM subtype GUID for WAVE_FORMAT_EXTENSIBLE. */
+    const unsigned char pcm_guid[16] = {
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    };
+
+    std::string header;
+    header.reserve(68);
+    header += "RIFF";
+    append_u32(&header, file_size);
+    header += "WAVE";
+    header += "fmt ";
+    append_u32(&header, 40);
+    append_u16(&header, 0xFFFE); /* WAVE_FORMAT_EXTENSIBLE */
+    append_u16(&header, static_cast<std::uint16_t>(channels));
+    append_u32(&header, static_cast<std::uint32_t>(sample_rate));
+    append_u32(&header, byte_rate);
+    append_u16(&header, block_align);
+    append_u16(&header, 24);
+    append_u16(&header, 22); /* extension size */
+    append_u16(&header, 24); /* valid bits per sample */
+    append_u32(&header, channel_mask);
+    header.append(reinterpret_cast<const char *>(pcm_guid), sizeof(pcm_guid));
+    header += "data";
+    append_u32(&header, data_size);
+
+    std::string pcm;
+    pcm.reserve(static_cast<std::size_t>(data_size));
+    for (std::size_t i = 0; i < total_samples; ++i) {
+        float value = interleaved[i];
+        if (value > 1.0f) value = 1.0f;
+        else if (value < -1.0f) value = -1.0f;
+        const std::int32_t sample = static_cast<std::int32_t>(std::lround(
+            value * (value < 0.0f ? 8388608.0f : 8388607.0f)));
+        const std::uint32_t bits = static_cast<std::uint32_t>(sample) & 0x00ffffffu;
+        pcm.push_back(static_cast<char>(bits & 0xffu));
+        pcm.push_back(static_cast<char>((bits >> 8) & 0xffu));
+        pcm.push_back(static_cast<char>((bits >> 16) & 0xffu));
+    }
+
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) return set_error(error, "could not write WAV: " + path);
+    file.write(header.data(), static_cast<std::streamsize>(header.size()));
+    if (!pcm.empty()) {
+        file.write(pcm.data(), static_cast<std::streamsize>(pcm.size()));
+    }
+    if (!file) return set_error(error, "failed while writing WAV: " + path);
+    return true;
+}
+
 bool split_stereo(const WavBuffer &source, std::vector<float> *left,
                   std::vector<float> *right, std::string *error) {
     if (!left || !right) return set_error(error, "null stereo output");
