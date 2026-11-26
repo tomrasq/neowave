@@ -33,6 +33,8 @@ enum class FontId {
     Medium,
     Large,
     Mono,
+    /* Slightly larger JetBrains Mono for the transport clock readout. */
+    MonoClock,
 };
 
 enum class IconId {

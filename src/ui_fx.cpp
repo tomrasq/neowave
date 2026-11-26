@@ -7,7 +7,7 @@ Rect fx_rack_rect(const App &app) {
     /* Width follows the legacy 64% rule; height gets two extra percent so the
      * taller fader cards and wider section margins still fit comfortably. */
     const int width = app.fb_width * 64 / 100;
-    const int height = width * 72 / 100;
+    const int height = width * 74 / 100;
     return rect(static_cast<float>((app.fb_width - width) / 2),
                 static_cast<float>((app.fb_height - height) / 2),
                 static_cast<float>(width), static_cast<float>(height));
@@ -150,7 +150,7 @@ std::vector<FxUiControl> fx_collect_ui_controls(const Renderer &renderer,
         FxUiControl file;
         file.kind = FxUiControlKind::File;
         file.pref_w = renderer.text_width(file_label.c_str(), FontId::Small) +
-                      2.0f * kFxButtonPadX;
+                      2.0f * kFxButtonPadX + 48.0f;
         file.pref_w = std::min(file.pref_w, max_w);
         file.pref_h = 28.0f + 2.0f * kFxButtonPadY;
         controls.push_back(file);

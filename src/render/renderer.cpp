@@ -154,7 +154,7 @@ void Renderer::cleanup() {
 
 bool Renderer::init_fonts(std::string *error) {
     cleanup();
-    fonts_.resize(7);
+    fonts_.resize(8);
 
     std::vector<unsigned char> sans_data;
     if (!read_asset("Inter_24pt-Regular.ttf", &sans_data, error)) return false;
@@ -170,6 +170,7 @@ bool Renderer::init_fonts(std::string *error) {
         {FontId::SmallButton, "Inter_24pt-Regular.ttf", 15},
         {FontId::Medium, "Inter_24pt-Regular.ttf", 20},
         {FontId::Large, "Inter_24pt-Regular.ttf", 32},
+        {FontId::MonoClock, "JetBrainsMono-Regular.ttf", 24},
     };
 
     for (const FontSpec &spec : specs) {
