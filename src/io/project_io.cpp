@@ -1,5 +1,7 @@
 #include "io/project_io.h"
 
+#include "audio/engine.h"
+#include "audio/project_bridge.h"
 #include "core/json.h"
 #include "io/wav.h"
 
@@ -755,46 +757,62 @@ bool export_mixdown(const ProjectModel &project,
 
     std::vector<float> interleaved(
         static_cast<std::size_t>(max_frame) * 2U, 0.0f);
-    const float master = project.master.volume;
-    const float left_gain = project.master.pan > 0.0f
-        ? 1.0f - project.master.pan : 1.0f;
-    const float right_gain = project.master.pan < 0.0f
-        ? 1.0f + project.master.pan : 1.0f;
 
-    for (const TrackModel &track : project.tracks) {
-        if (track.muted) continue;
-        for (const ClipModel &clip : track.clips) {
-            if (clip.kind != ClipKind::Audio) continue;
-            const ClipSource *audio = project.find_source_by_id(clip.source_id);
-            if (!audio || !audio->has_audio_data()) continue;
-            const std::int64_t start = clip.start_samples(rate);
-            const std::int64_t offset = seconds_to_samples(clip.offset, rate);
-            std::int64_t length = clip.active_length;
-            if (length <= 0) {
-                length = seconds_to_samples(clip.duration, rate);
-            }
-            const float track_gain = track.volume;
-            const float tl = track_gain * track.vol_l * master * left_gain;
-            const float tr = track_gain * track.vol_r * master * right_gain;
-            for (std::int64_t f = 0; f < length; ++f) {
-                const std::int64_t timeline = start + f;
-                if (timeline < 0 || timeline >= max_frame) continue;
-                const std::int64_t source = offset + f;
-                if (source < 0 ||
-                    static_cast<std::size_t>(source) >= audio->audio_left.size()) {
-                    continue;
-                }
-                const std::size_t index = static_cast<std::size_t>(source);
-                const std::size_t out = static_cast<std::size_t>(timeline) * 2U;
-                const float sample_l = audio->audio_left[index];
-                const float sample_r =
-                    clip.stereo && index < audio->audio_right.size()
-                        ? audio->audio_right[index] : sample_l;
-                interleaved[out] += sample_l * tl;
-                interleaved[out + 1U] += sample_r * tr;
+    /* Render with the same offline engine used for MIDI bounce. The old manual
+     * sum ignored MIDI clips and every LV2 effect; the engine reproduces the
+     * normal mix path (instruments, track/master FX, fades, gain and pan). */
+    ProjectModel render_project = project;
+    render_project.loop.enabled = false; /* export the whole arrangement */
+    for (TrackModel &track : render_project.tracks) {
+        for (ClipModel &clip : track.clips) {
+            if (clip.kind == ClipKind::Audio && clip.active_length <= 0) {
+                clip.active_length = seconds_to_samples(clip.duration, rate);
             }
         }
     }
+
+    NwAudioEngine *engine = nw_audio_create_offline();
+    if (!engine) {
+        if (error) *error = "could not create offline mixdown engine";
+        return false;
+    }
+    nw_audio_set_sample_rate(engine, static_cast<std::uint32_t>(rate));
+    float prime[1] = {0.0f};
+    nw_audio_render(engine, prime, prime, 0); /* apply the rate command */
+
+    AudioBridge bridge(engine);
+    std::string publish_error;
+    if (!bridge.publish(render_project, &publish_error)) {
+        if (error) {
+            *error = publish_error.empty() ? "could not publish mixdown project"
+                                           : publish_error;
+        }
+        nw_audio_destroy(engine);
+        return false;
+    }
+
+    nw_audio_set_time(engine, 0.0);
+    nw_audio_set_playing(engine, 1);
+    nw_audio_render(engine, prime, prime, 0); /* apply transport commands */
+
+    constexpr std::uint32_t kRenderBlock = 512;
+    std::vector<float> block_l(kRenderBlock, 0.0f);
+    std::vector<float> block_r(kRenderBlock, 0.0f);
+    for (std::int64_t done = 0; done < max_frame;) {
+        const std::uint32_t frames = static_cast<std::uint32_t>(
+            std::min<std::int64_t>(kRenderBlock, max_frame - done));
+        nw_audio_render(engine, block_l.data(), block_r.data(), frames);
+        for (std::uint32_t f = 0; f < frames; ++f) {
+            const std::size_t out =
+                static_cast<std::size_t>(done + static_cast<std::int64_t>(f)) * 2U;
+            interleaved[out] = block_l[f];
+            interleaved[out + 1U] = block_r[f];
+        }
+        done += frames;
+    }
+
+    bridge.unpublish();
+    nw_audio_destroy(engine);
 
     std::string path = name_or_path;
     if (!ends_with(path, ".wav")) path += ".wav";
