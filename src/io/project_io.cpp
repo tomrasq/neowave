@@ -92,6 +92,20 @@ std::string project_label(const fs::path &folder) {
     return name;
 }
 
+/* The Grumpy Equalizer used to store band controls as a 0..2 multiplier with
+ * 1.0 = flat. It now uses -12..12 dB with 0.0 = flat, so migrate old projects
+ * linearly to keep the saved tone unchanged. */
+void migrate_legacy_eq_bands(FxEntry &fx) {
+    constexpr const char *kEqUri =
+        "https://grumpydog.dev/plugins/grumpy-equalizer";
+    if (fx.plugin_uri != kEqUri) return;
+    for (FxPort &port : fx.ports) {
+        if (port.symbol.compare(0, 4, "band") != 0) continue;
+        const float db = (port.value - 1.0f) * 12.0f;
+        port.value = std::max(-12.0f, std::min(12.0f, db));
+    }
+}
+
 void load_fx_chain(const JsonValue &array, ProjectModel *project,
                    std::vector<FxEntry> *out) {
     if (!project || !out) return;
@@ -120,6 +134,7 @@ void load_fx_chain(const JsonValue &array, ProjectModel *project,
             }
         }
 
+        if (project->version < 4) migrate_legacy_eq_bands(fx);
         out->push_back(std::move(fx));
     }
 }
