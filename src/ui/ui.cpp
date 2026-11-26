@@ -39,14 +39,41 @@ bool same_rect(const Rect &a, const Rect &b) {
     return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
 }
 
-void slider_value_text(const Widget &widget, char *out, std::size_t size) {
+/* Slider travel is defined in normalized parameter space. For logarithmic
+ * FX controls the value is exponential in t, so the inverse log is required
+ * to keep the thumb under the pointer; using the linear value range here made
+ * the low end look stuck and then jump. */
+float slider_normalized(const Widget &widget) {
+    const float span = widget.max_value - widget.min_value;
+    if (span <= 0.0f) return 0.0f;
+    float t = (widget.value - widget.min_value) / span;
+    if (widget.logarithmic && widget.min_value > 0.0f &&
+        widget.max_value > widget.min_value) {
+        t = std::log(std::max(widget.value, widget.min_value) /
+                     widget.min_value) /
+            std::log(widget.max_value / widget.min_value);
+    }
+    return std::max(0.0f, std::min(1.0f, t));
+}
+
+void format_slider_value(const Widget &widget, char *out, std::size_t size) {
+    int precision = widget.precision;
+    /* Integer Hz hides sub-hertz movement at the bottom of a logarithmic
+     * frequency fader, which makes its low end appear stuck. */
+    if (widget.logarithmic && precision == 0 && widget.value < 100.0f) {
+        precision = 1;
+    }
     char fmt[16];
-    if (widget.precision < 0) {
-        std::snprintf(fmt, sizeof(fmt), "%%.%dg", -widget.precision);
+    if (precision < 0) {
+        std::snprintf(fmt, sizeof(fmt), "%%.%dg", -precision);
     } else {
-        std::snprintf(fmt, sizeof(fmt), "%%.%df", widget.precision);
+        std::snprintf(fmt, sizeof(fmt), "%%.%df", precision);
     }
     std::snprintf(out, size, fmt, widget.value);
+}
+
+void slider_value_text(const Widget &widget, char *out, std::size_t size) {
+    format_slider_value(widget, out, size);
 }
 
 struct HorizontalSliderLayout {
@@ -77,10 +104,7 @@ HorizontalSliderLayout horizontal_slider_layout(const Widget &widget,
         layout.slider_x = r.x;
         layout.slider_w = r.w;
     }
-    const float span = widget.max_value - widget.min_value;
-    const float t = span > 0.0f
-        ? std::max(0.0f, std::min(1.0f,
-            (widget.value - widget.min_value) / span)) : 0.0f;
+    const float t = slider_normalized(widget);
     layout.thumb_x = layout.slider_x +
                      t * std::max(0.0f, layout.slider_w - layout.thumb_w);
     return layout;
@@ -208,6 +232,8 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
         widget->compact = spec.compact;
         widget->vertical_slider = spec.vertical_slider;
         widget->precision = spec.precision;
+        widget->logarithmic = spec.logarithmic;
+        widget->step_value = spec.step_value;
         if (reset_value) {
             widget->value_bool = spec.value_bool;
             widget->value = spec.value;
@@ -1070,19 +1096,10 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     }
 
     case WidgetKind::Slider: {
-        char fmt[16];
         char value_buf[48];
-        if (widget.precision < 0) {
-            std::snprintf(fmt, sizeof(fmt), "%%.%dg", -widget.precision);
-        } else {
-            std::snprintf(fmt, sizeof(fmt), "%%.%df", widget.precision);
-        }
-        std::snprintf(value_buf, sizeof(value_buf), fmt, widget.value);
+        format_slider_value(widget, value_buf, sizeof(value_buf));
 
-        const float span = widget.max_value - widget.min_value;
-        const float t = span > 0.0f
-            ? std::max(0.0f, std::min(1.0f,
-                (widget.value - widget.min_value) / span)) : 0.0f;
+        const float t = slider_normalized(widget);
 
         if (widget.vertical_slider) {
             bottom_shadow(renderer, r, kThemeShadow);

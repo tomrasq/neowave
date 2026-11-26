@@ -20,7 +20,9 @@ constexpr double DEFAULT_TEMPO = 110.0;
 constexpr int DEFAULT_TIME_SIGNATURE_NUMERATOR = 4;
 constexpr int DEFAULT_TIME_SIGNATURE_DENOMINATOR = 4;
 constexpr int DEFAULT_SAMPLE_RATE = 48000;
-constexpr int PROJECT_FORMAT_VERSION = 3;
+/* v4 converts legacy Grumpy Equalizer band gains (0..2, 1.0 = flat) to
+ * centered decibels (-12..12, 0.0 = flat). */
+constexpr int PROJECT_FORMAT_VERSION = 4;
 
 using StableId = std::uint64_t;
 constexpr StableId kInvalidStableId = 0;
