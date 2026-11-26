@@ -37,11 +37,6 @@ public:
     /* Convenience for engines with no concurrent callback. */
     void detach();
 
-    uint64_t generation() const { return next_generation_ - 1; }
-
-    /* Diagnostics: runtime currently published for a track, if any. */
-    NwFxRuntime *fx_runtime(uint64_t track_id) const;
-
 private:
     struct SnapshotOwner;
     struct FxCacheEntry {

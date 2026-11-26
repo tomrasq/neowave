@@ -256,10 +256,6 @@ public:
     bool text_event(const char *text);
     bool wheel(float xoffset, float yoffset);
 
-    void inject_mouse(const UiInput &input);
-    bool inject_key(UiKey key, int mods = 0);
-    bool inject_text(const char *text);
-
     void focus(const char *id);
     const char *focused_id() const;
     /* Topmost hittable widget under this frame's pointer, or nullptr. */
@@ -312,6 +308,7 @@ private:
                             FontId font = FontId::Small) const;
 
     std::vector<Widget> widgets_;
+    mutable std::vector<std::size_t> draw_order_;
     std::vector<RadioGroup> groups_;
     std::vector<Popup> popups_;
     std::vector<Shortcut> shortcuts_;
@@ -330,9 +327,6 @@ private:
     bool mouse_clicked_ = false;
     bool mouse_released_ = false;
     int mods_ = 0;
-
-    bool has_pending_mouse_ = false;
-    UiInput pending_mouse_;
 
     int captured_ = -1;
     int focused_ = -1;

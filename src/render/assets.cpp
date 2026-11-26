@@ -73,10 +73,6 @@ std::string join_asset(const std::string &root, const char *relative) {
     return root + "/" + relative;
 }
 
-void set_asset_root(const std::string &root) {
-    g_asset_root = trim_trailing_slash(root);
-}
-
 const std::string &asset_root() {
     if (g_asset_root.empty()) g_asset_root = find_root();
     return g_asset_root;

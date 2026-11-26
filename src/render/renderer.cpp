@@ -507,12 +507,6 @@ void Renderer::clear_scissor() {
     glDisable(GL_SCISSOR_TEST);
 }
 
-int Renderer::lastVertexCount() const {
-    std::size_t count = 0;
-    for (const Batch &batch : batches_) count += batch.vertices.size();
-    return static_cast<int>(count);
-}
-
 void Renderer::flush() {
     if (batches_.empty()) return;
 

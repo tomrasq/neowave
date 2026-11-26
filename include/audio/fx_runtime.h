@@ -67,7 +67,6 @@ typedef struct NwFxPluginInfo {
  * must free control arrays with nw_fx_plugin_info_clear(). */
 uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out, char *error, uint32_t error_size);
 void nw_fx_plugin_info_clear(NwFxPluginInfo *info, uint32_t count);
-bool nw_fx_library_path(NwFxPluginInfo *info, const char *path);
 
 /* All functions below except nw_fx_runtime_process() are UI-thread only. */
 /* `stereo_bus` requests dual-mono instances for mono plugins on a stereo bus
@@ -76,8 +75,6 @@ NwFxRuntime *nw_fx_runtime_create(const NwFxChainSpec *spec,
                                   uint32_t sample_rate, bool stereo_bus);
 void nw_fx_runtime_destroy(NwFxRuntime *runtime);
 bool nw_fx_runtime_handles_midi(const NwFxRuntime *runtime);
-/* Diagnostic count of MIDI events delivered to plugin atom inputs. */
-uint64_t nw_fx_runtime_event_count(const NwFxRuntime *runtime);
 
 /* RT-safe. Sets control port `port_index` of the plugin instance identified
  * by `fx_id` to `value`. No allocation, no locking; safe to call from the

@@ -94,8 +94,6 @@ public:
     void scissor(const Rect &r);
     void clear_scissor();
 
-    int lastVertexCount() const;
-
 private:
     struct Vertex {
         float x, y;

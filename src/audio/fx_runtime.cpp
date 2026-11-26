@@ -17,7 +17,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/stat.h>
 #include <limits>
 #include <string>
 #include <utility>
@@ -141,11 +140,19 @@ float control_default(const LilvPlugin *plugin, const LilvPort *port) {
     return value;
 }
 
+/* For nodes owned by a plugin/port (URI, port symbol): borrowed, do not free. */
 void copy_node_text(const LilvNode *node, char *out, std::size_t size) {
     out[0] = '\0';
     if (!node || size == 0) return;
     const char *text = lilv_node_as_string(node);
     if (text) std::snprintf(out, size, "%s", text);
+}
+
+/* For lilv_plugin_get_name()/author_name() and lilv_port_get_name(), whose
+ * returned nodes must be freed by the caller. */
+void copy_owned_node_text(LilvNode *node, char *out, std::size_t size) {
+    copy_node_text(node, out, size);
+    if (node) lilv_node_free(node);
 }
 
 float port_number(const LilvNode *node, float fallback) {
@@ -197,9 +204,10 @@ extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
         if (!plugin) continue;
         NwFxPluginInfo &item = info[written];
         copy_node_text(lilv_plugin_get_uri(plugin), item.uri, sizeof(item.uri));
-        copy_node_text(lilv_plugin_get_name(plugin), item.name, sizeof(item.name));
-        copy_node_text(lilv_plugin_get_author_name(plugin), item.author,
-                       sizeof(item.author));
+        copy_owned_node_text(lilv_plugin_get_name(plugin), item.name,
+                             sizeof(item.name));
+        copy_owned_node_text(lilv_plugin_get_author_name(plugin), item.author,
+                             sizeof(item.author));
         copy_local_path(plugin, item.path, sizeof(item.path));
         item.accepts_path = !writable_property_uri(plugin).empty();
         if (item.uri[0] == '\0') continue;
@@ -242,8 +250,8 @@ extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
             NwFxControlInfo &control = item.controls[control_index++];
             copy_node_text(lilv_port_get_symbol(plugin, port), control.symbol,
                            sizeof(control.symbol));
-            copy_node_text(lilv_port_get_name(plugin, port), control.name,
-                           sizeof(control.name));
+            copy_owned_node_text(lilv_port_get_name(plugin, port), control.name,
+                                 sizeof(control.name));
             LilvNode *def = nullptr;
             LilvNode *min = nullptr;
             LilvNode *max = nullptr;
@@ -315,14 +323,6 @@ extern "C" void nw_fx_plugin_info_clear(NwFxPluginInfo *info, uint32_t count) {
     if (!info) return;
     for (uint32_t i = 0; i < count; ++i) delete[] info[i].controls;
     delete[] info;
-}
-
-extern "C" bool nw_fx_library_path(NwFxPluginInfo *info, const char *path) {
-    if (!info || !path || !*path) return false;
-    struct stat st{};
-    if (::stat(path, &st) != 0) return false;
-    std::snprintf(info->path, sizeof(info->path), "%s", path);
-    return true;
 }
 
 struct NwFxRuntime {
@@ -487,7 +487,6 @@ struct NwFxRuntime {
     std::vector<float> out_r = std::vector<float>(kMaxFrames, 0.0f);
     bool handles_midi = false;
     bool produces_audio = false;
-    uint64_t delivered_events = 0;
 
     void clear_atom_in(Plugin &plugin) const {
         auto *sequence = reinterpret_cast<LV2_Atom_Sequence *>(plugin.atom_in);
@@ -775,10 +774,6 @@ extern "C" bool nw_fx_runtime_handles_midi(const NwFxRuntime *runtime) {
     return runtime && runtime->handles_midi;
 }
 
-extern "C" uint64_t nw_fx_runtime_event_count(const NwFxRuntime *runtime) {
-    return runtime ? runtime->delivered_events : 0;
-}
-
 extern "C" bool nw_fx_runtime_set_port(NwFxRuntime *runtime, uint64_t fx_id,
                                        uint32_t port_index, float value) {
     if (!runtime) return false;
@@ -801,8 +796,6 @@ extern "C" void nw_fx_runtime_process(NwFxRuntime *runtime, float *left,
     if (!runtime || runtime->plugins.empty() || !left || !right || frames == 0)
         return;
     if (frames > kMaxFrames) frames = static_cast<uint32_t>(kMaxFrames);
-    if (runtime->handles_midi) runtime->delivered_events += event_count;
-
     std::copy(left, left + frames, runtime->in_l.begin());
     std::copy(right, right + frames, runtime->in_r.begin());
     std::fill(runtime->out_l.begin(), runtime->out_l.begin() + frames, 0.0f);
