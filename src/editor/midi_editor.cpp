@@ -495,20 +495,22 @@ MidiInputResult MidiEditor::mouse_move(float x, float y) {
     }
 
     cursor_tick_ = tick_at_x(x);
+    const bool inside_grid =
+        x >= grid_.x && x < grid_.x + grid_.w &&
+        y >= grid_.y && y < grid_.y + grid_.h;
     const bool over_keys =
         x >= window_.x && x < window_.x + kMidiKeyWidth &&
         y >= grid_.y && y < grid_.y + grid_.h;
-    hover_pitch_ = over_keys ? pitch_at_y(y) : -1;
+    /* Track the pitch under the cursor over both the piano keys and the note
+     * grid: the highlighted row and its note-name label are useful even when
+     * the cursor is not directly on a key. */
+    hover_pitch_ = (over_keys || inside_grid) ? pitch_at_y(y) : -1;
     bool resize = false;
     const MidiNote *hovered = note_at(x, y, &resize);
     hover_note_id_ = hovered ? hovered->id : kInvalidStableId;
 
     ClipModel *target = editable_clip();
     if (!target) return result;
-
-    const bool inside_grid =
-        x >= grid_.x && x < grid_.x + grid_.w &&
-        y >= grid_.y && y < grid_.y + grid_.h;
 
     switch (gesture_) {
     case MidiGesture::Note: {
