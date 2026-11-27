@@ -522,8 +522,8 @@ struct NwFxRuntime {
         return true;
     }
 
-    void write_atom(Plugin &plugin, const NwMidiEvent *events,
-                    uint32_t count) const {
+    void write_atom(Plugin &plugin, const NwMidiEvent *events, uint32_t count,
+                    bool send_path) const {
         clear_atom_in(plugin);
 
         uint8_t *base = plugin.atom_in;
@@ -543,7 +543,7 @@ struct NwFxRuntime {
             std::memset(message + 3, 0, lv2_atom_pad_size(3) - 3);
             offset += event_size;
         }
-        append_path_atom(plugin, &offset);
+        if (send_path) append_path_atom(plugin, &offset);
         reinterpret_cast<LV2_Atom_Sequence *>(plugin.atom_in)->atom.size =
             offset - sizeof(LV2_Atom);
     }
@@ -819,13 +819,17 @@ extern "C" void nw_fx_runtime_process(NwFxRuntime *runtime, float *left,
 
     for (NwFxRuntime::Plugin &plugin : runtime->plugins) {
         if (plugin.atom_in_port != kNoPort) {
+            /* Send a patch:Set Path atom only once. Re-sending it every block
+             * makes asynchronous plugins (e.g. soundfont) queue a fresh full
+             * SoundFont load for every render block. */
+            const bool send_path = !plugin.path_sent &&
+                                   plugin.property_urid != 0 &&
+                                   !plugin.atom_path.empty();
             if (plugin.is_midi_target) {
-                runtime->write_atom(plugin, events, event_count);
-            } else if (!plugin.path_sent && plugin.property_urid != 0 &&
-                       !plugin.atom_path.empty()) {
-                /* Send the patch:Set Path atom (e.g. convolver IR file) to any
-                 * atom plugin with a writable property, not just MIDI targets. */
-                runtime->write_atom(plugin, nullptr, 0);
+                runtime->write_atom(plugin, events, event_count, send_path);
+                if (send_path) plugin.path_sent = true;
+            } else if (send_path) {
+                runtime->write_atom(plugin, nullptr, 0, true);
                 plugin.path_sent = true;
             } else {
                 runtime->clear_atom_in(plugin);
