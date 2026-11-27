@@ -25,6 +25,8 @@ inline const Color kThemeMeterPanel    = c255(113, 124, 158, 163);
 inline const Color kThemeMeterTrough   = c255(54, 60, 80, 255);
 inline const Color kThemeMeterClipIdle = c255(54, 60, 80, 255);
 inline const Color kThemeMeterText     = c255(18, 20, 30);
+/* Toast: the dark meter-trough colour at 80% opacity. */
+inline const Color kThemeToastBg      = c255(54, 60, 80, 204);
 
 inline const Color kThemeText          = c255(30, 33, 46);
 inline const Color kThemeTextDim       = c255(96, 102, 122);
@@ -47,7 +49,7 @@ inline const Color kThemeDropdownFocus = c255(188, 198, 226);
 /* Transport clock: button-like light face, 80% opaque, with a slightly
  * lighter dark readout so the smaller monospace digits stay legible. */
 inline const Color kThemeClockBg       = c255(220, 225, 240, 204);
-inline const Color kThemeClockText     = c255(70, 76, 96);
+inline const Color kThemeClockText     = c255(58, 64, 82);
 inline const Color kThemeClockPlay     = c255(24, 128, 66);
 /* Faint fill for the FX rack's chain, parameters and plugin regions. */
 inline const Color kThemeFxRegion      = c255(235, 239, 248, 100);
