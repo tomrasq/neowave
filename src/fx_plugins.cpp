@@ -3,6 +3,22 @@
 namespace nw {
 namespace app {
 
+namespace {
+
+FxWidgetKind fx_widget_kind(const char *name) {
+    if (!name || !*name) return FxWidgetKind::Default;
+    if (std::strcmp(name, "knob") == 0) return FxWidgetKind::Knob;
+    if (std::strcmp(name, "fader") == 0) return FxWidgetKind::Fader;
+    if (std::strcmp(name, "hslider") == 0) return FxWidgetKind::HSlider;
+    if (std::strcmp(name, "radio") == 0) return FxWidgetKind::Radio;
+    if (std::strcmp(name, "select") == 0) return FxWidgetKind::Select;
+    if (std::strcmp(name, "toggle") == 0) return FxWidgetKind::Toggle;
+    if (std::strcmp(name, "button") == 0) return FxWidgetKind::Button;
+    return FxWidgetKind::Default;
+}
+
+} // namespace
+
 void set_fx_path_value(App &app, StableId track_id, bool master, int index,
                        const std::string &path) {
     std::vector<FxEntry> *chain =
@@ -36,6 +52,14 @@ void load_fx_plugins(App &app) {
             FxControlDesc control;
             control.symbol = info.symbol;
             control.name = info.name[0] ? info.name : info.symbol;
+            control.widget = fx_widget_kind(info.widget);
+            control.page = info.page[0] ? info.page : "Main";
+            control.group = info.group;
+            control.unit = info.unit;
+            control.order = info.order;
+            control.column = info.column;
+            control.row = info.row;
+            control.hidden = info.hidden;
             control.min_value = info.min_value;
             control.max_value = info.max_value;
             control.default_value = info.default_value;

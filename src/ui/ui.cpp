@@ -12,6 +12,13 @@ namespace {
 constexpr float kListRowHeight = 22.0f;
 /* Slider value tips stay up briefly after the last change, then disappear. */
 constexpr int kValueTipFrames = 45;
+/* Knobs use relative travel: a full 140px drag covers the full range, while a
+ * wheel notch contributes a small normalized step. Shift divides both by five. */
+constexpr float kKnobDragRangePx = 140.0f;
+constexpr float kKnobWheelRangePx = 120.0f;
+constexpr float kKnobFineFactor = 0.2f;
+constexpr int kDoubleClickMs = 300;
+constexpr float kPi = 3.14159265f;
 
 /* Original Neowave controls have no border: draw_frame() paints a single
  * translucent line along the bottom edge before the control fill. */
@@ -89,6 +96,49 @@ void draw_star(Renderer &renderer, const Rect &box, Color c, bool filled) {
     }
 }
 
+/* Knobs are built from many radial quads rather than a few line segments or
+ * horizontal spans. Neighbouring quads share an edge, and the app requests a
+ * multisampled framebuffer, so the ring and face have smooth edges without
+ * adding a widget toolkit or a custom shader. */
+void draw_arc(Renderer &renderer, float cx, float cy, float radius,
+              float thickness, float start_angle, float sweep, Color c) {
+    if (radius <= 0.0f || thickness <= 0.0f || sweep <= 0.0f) return;
+    const float inner = radius - thickness * 0.5f;
+    const float outer = radius + thickness * 0.5f;
+    const int segments = std::max(
+        32, static_cast<int>(std::ceil(radius * sweep / 1.2f)));
+    const float epsilon = 0.0035f;
+    for (int i = 0; i < segments; ++i) {
+        float a0 = start_angle + sweep * static_cast<float>(i) /
+                                     static_cast<float>(segments);
+        float a1 = start_angle + sweep * static_cast<float>(i + 1) /
+                                     static_cast<float>(segments);
+        if (i > 0) a0 -= epsilon;
+        a1 += epsilon;
+        renderer.quad(cx + std::cos(a0) * inner, cy + std::sin(a0) * inner,
+                      cx + std::cos(a0) * outer, cy + std::sin(a0) * outer,
+                      cx + std::cos(a1) * outer, cy + std::sin(a1) * outer,
+                      cx + std::cos(a1) * inner, cy + std::sin(a1) * inner, c);
+    }
+}
+
+void draw_filled_circle(Renderer &renderer, float cx, float cy, float radius,
+                        Color c) {
+    if (radius <= 0.0f) return;
+    const int segments = std::max(
+        48, static_cast<int>(std::ceil(radius * 2.0f)));
+    for (int i = 0; i < segments; ++i) {
+        const float a0 = kPi * 2.0f * static_cast<float>(i) /
+                         static_cast<float>(segments);
+        const float a1 = kPi * 2.0f * static_cast<float>(i + 1) /
+                         static_cast<float>(segments);
+        renderer.quad(cx, cy,
+                      cx + std::cos(a0) * radius, cy + std::sin(a0) * radius,
+                      cx + std::cos(a1) * radius, cy + std::sin(a1) * radius,
+                      cx, cy, c);
+    }
+}
+
 Rect list_trailing_rect(const Rect &r, float y) {
     return rect(r.x + r.w - 22.0f, y, 18.0f, kListRowHeight);
 }
@@ -97,17 +147,37 @@ Rect list_trailing_rect(const Rect &r, float y) {
  * FX controls the value is exponential in t, so the inverse log is required
  * to keep the thumb under the pointer; using the linear value range here made
  * the low end look stuck and then jump. */
-float slider_normalized(const Widget &widget) {
+float normalized_value(const Widget &widget, float value) {
     const float span = widget.max_value - widget.min_value;
     if (span <= 0.0f) return 0.0f;
-    float t = (widget.value - widget.min_value) / span;
+    float t = (value - widget.min_value) / span;
     if (widget.logarithmic && widget.min_value > 0.0f &&
         widget.max_value > widget.min_value) {
-        t = std::log(std::max(widget.value, widget.min_value) /
+        t = std::log(std::max(value, widget.min_value) /
                      widget.min_value) /
             std::log(widget.max_value / widget.min_value);
     }
     return std::max(0.0f, std::min(1.0f, t));
+}
+
+float slider_normalized(const Widget &widget) {
+    return normalized_value(widget, widget.value);
+}
+
+float value_from_normalized(const Widget &widget, float t) {
+    t = std::max(0.0f, std::min(1.0f, t));
+    float value = widget.min_value + t * (widget.max_value - widget.min_value);
+    if (widget.logarithmic && widget.min_value > 0.0f &&
+        widget.max_value > widget.min_value) {
+        value = widget.min_value *
+                std::pow(widget.max_value / widget.min_value, t);
+    }
+    if (widget.step_value > 0.0f) {
+        const float steps = std::round((value - widget.min_value) /
+                                       widget.step_value);
+        value = widget.min_value + steps * widget.step_value;
+    }
+    return std::max(widget.min_value, std::min(widget.max_value, value));
 }
 
 void format_slider_value(const Widget &widget, char *out, std::size_t size) {
@@ -399,6 +469,30 @@ Widget &UI::vslider(const char *id, const char *label, Rect r,
     spec.max_value = max_value;
     spec.value = initial;
     spec.vertical_slider = true;
+    spec.precision = std::max(-6, std::min(6, precision));
+    spec.logarithmic = logarithmic;
+    spec.step_value = std::max(0.0f, step_value);
+    spec.on_change = std::move(on_change);
+    return add_or_update(spec, true);
+}
+
+Widget &UI::knob(const char *id, const char *label, const char *unit, Rect r,
+                 float min_value, float max_value, float initial,
+                 float default_value,
+                 std::function<void(Widget &)> on_change, int precision,
+                 bool logarithmic, float step_value) {
+    Widget spec;
+    spec.id = id ? id : "";
+    spec.label = label ? label : "";
+    spec.unit = unit ? unit : "";
+    spec.rect = r;
+    spec.kind = WidgetKind::Knob;
+    spec.layer = current_layer_;
+    spec.popup_id = current_popup_;
+    spec.min_value = min_value;
+    spec.max_value = max_value;
+    spec.value = initial;
+    spec.default_value = default_value;
     spec.precision = std::max(-6, std::min(6, precision));
     spec.logarithmic = logarithmic;
     spec.step_value = std::max(0.0f, step_value);
@@ -753,9 +847,29 @@ bool UI::text_event(const char *text) {
     return true;
 }
 
-bool UI::wheel(float xoffset, float yoffset) {
+bool UI::knob_wheel(float yoffset, int mods) {
+    if (yoffset == 0.0f) return false;
+    for (std::size_t i = widgets_.size(); i-- > 0;) {
+        Widget &widget = widgets_[i];
+        if (widget.kind != WidgetKind::Knob || !widget_hittable(widget) ||
+            !contains(widget.rect, mouse_x_, mouse_y_) ||
+            (widget.clip_rect.w > 0.0f && widget.clip_rect.h > 0.0f &&
+             !contains(widget.clip_rect, mouse_x_, mouse_y_))) {
+            continue;
+        }
+        const float fine = (mods & kUiModShift) ? kKnobFineFactor : 1.0f;
+        const float t = slider_normalized(widget) +
+                        yoffset * fine / kKnobWheelRangePx;
+        set_numeric_value(widget, value_from_normalized(widget, t));
+        return true;
+    }
+    return false;
+}
+
+bool UI::wheel(float xoffset, float yoffset, int mods) {
     (void)xoffset;
     if (yoffset == 0.0f) return false;
+    if (knob_wheel(yoffset, mods)) return true;
 
     for (std::size_t i = widgets_.size(); i-- > 0;) {
         Widget &widget = widgets_[i];
@@ -900,6 +1014,24 @@ int UI::hit_test(float x, float y) const {
     return best;
 }
 
+bool UI::set_numeric_value(Widget &widget, float value) {
+    if (widget.max_value <= widget.min_value) return false;
+    float next = std::max(widget.min_value, std::min(widget.max_value, value));
+    if (widget.step_value > 0.0f) {
+        const float steps = std::round((next - widget.min_value) /
+                                       widget.step_value);
+        next = widget.min_value + steps * widget.step_value;
+        next = std::max(widget.min_value, std::min(widget.max_value, next));
+    }
+    if (std::fabs(next - widget.value) < 0.0001f) return false;
+    widget.value = next;
+    widget.changed = true;
+    widget.value_tip_frame = frame_;
+    any_changed_ = true;
+    if (widget.on_change) widget.on_change(widget);
+    return true;
+}
+
 void UI::update_slider(Widget &widget, float mouse_x, float mouse_y) {
     if (widget.max_value <= widget.min_value) return;
     float t = 0.0f;
@@ -910,26 +1042,16 @@ void UI::update_slider(Widget &widget, float mouse_x, float mouse_y) {
         const float span = widget.rect.w > 1.0f ? widget.rect.w : 1.0f;
         t = (mouse_x - widget.rect.x) / span;
     }
-    t = std::max(0.0f, std::min(1.0f, t));
+    set_numeric_value(widget, value_from_normalized(widget, t));
+}
 
-    float next = widget.min_value + t * (widget.max_value - widget.min_value);
-    if (widget.logarithmic && widget.min_value > 0.0f &&
-        widget.max_value > widget.min_value) {
-        next = widget.min_value *
-               std::pow(widget.max_value / widget.min_value, t);
-    }
-    if (widget.step_value > 0.0f) {
-        const float steps = std::round((next - widget.min_value) /
-                                       widget.step_value);
-        next = widget.min_value + steps * widget.step_value;
-        next = std::max(widget.min_value, std::min(widget.max_value, next));
-    }
-    if (std::fabs(next - widget.value) < 0.0001f) return;
-    widget.value = next;
-    widget.changed = true;
-    widget.value_tip_frame = frame_;
-    any_changed_ = true;
-    if (widget.on_change) widget.on_change(widget);
+void UI::update_knob(Widget &widget, float mouse_y) {
+    if (widget.max_value <= widget.min_value) return;
+    const float fine = widget.drag_fine ? kKnobFineFactor : 1.0f;
+    const float pixels = capture_y_ - mouse_y;
+    const float start_t = normalized_value(widget, widget.drag_start_value);
+    const float t = start_t + pixels * fine / kKnobDragRangePx;
+    set_numeric_value(widget, value_from_normalized(widget, t));
 }
 
 void UI::update_scrollbar(Widget &widget, float mouse_x, float mouse_y) {
@@ -985,6 +1107,7 @@ void UI::activate(Widget &widget) {
     case WidgetKind::Button:
     case WidgetKind::IconButton:
     case WidgetKind::Slider:
+    case WidgetKind::Knob:
     case WidgetKind::TextField:
     case WidgetKind::ScrollBar:
     case WidgetKind::Custom:
@@ -1024,7 +1147,24 @@ void UI::process_events() {
         capture_x_ = mouse_x_;
         capture_y_ = mouse_y_;
 
+        const auto now = std::chrono::steady_clock::now();
+        const bool double_click =
+            hover_index == last_click_index_ &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_click_time_).count() < kDoubleClickMs;
+        last_click_index_ = hover_index;
+        last_click_time_ = now;
+
         switch (widget.kind) {
+        case WidgetKind::Knob:
+            if (double_click) {
+                set_numeric_value(widget, widget.default_value);
+            } else {
+                captured_ = hover_index;
+                widget.drag_start_value = widget.value;
+                widget.drag_fine = (mods_ & kUiModShift) != 0;
+            }
+            break;
         case WidgetKind::Slider:
         case WidgetKind::ScrollBar:
             captured_ = hover_index;
@@ -1067,6 +1207,8 @@ void UI::process_events() {
         Widget &widget = widgets_[static_cast<std::size_t>(captured_)];
         if (widget.kind == WidgetKind::Slider) {
             update_slider(widget, mouse_x_, mouse_y_);
+        } else if (widget.kind == WidgetKind::Knob) {
+            update_knob(widget, mouse_y_);
         } else if (widget.kind == WidgetKind::ScrollBar) {
             update_scrollbar(widget, mouse_x_, mouse_y_);
         }
@@ -1080,6 +1222,7 @@ void UI::process_events() {
                 widget.selected_item = pressed_row_;
                 activate(widget);
             } else if (widget.kind != WidgetKind::Slider &&
+                       widget.kind != WidgetKind::Knob &&
                        widget.kind != WidgetKind::ScrollBar &&
                        contains(widget.rect, mouse_x_, mouse_y_)) {
                 activate(widget);
@@ -1273,6 +1416,46 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
         break;
     }
 
+    case WidgetKind::Knob: {
+        /* Ableton-style device knob: dark circular body, blue value ring, and
+         * a short pale pointer. The ring is a 270-degree arc with its gap at
+         * the bottom, matching the device strips users already know. */
+        const float cx = r.x + r.w * 0.5f;
+        const float cy = r.y + r.h * 0.5f;
+        const float radius = std::min(r.w, r.h) * 0.42f;
+        if (radius <= 1.0f) break;
+        const float start_angle = kPi * 0.75f;
+        const float sweep = kPi * 1.5f;
+        const float t = slider_normalized(widget);
+        const Color ring_bg = rgba(0.42f, 0.45f, 0.53f, 1.0f);
+        const Color ring_fg = rgba(0.27f, 0.55f, 0.92f, 1.0f);
+        draw_arc(renderer, cx, cy, radius, 3.0f, start_angle, sweep, ring_bg);
+        if (t > 0.0f) {
+            draw_arc(renderer, cx, cy, radius, 3.5f, start_angle,
+                     sweep * t, ring_fg);
+        }
+
+        const float face_r = radius * 0.72f;
+        draw_filled_circle(renderer, cx, cy, face_r,
+                           rgba(0.22f, 0.24f, 0.29f, 1.0f));
+        draw_filled_circle(renderer, cx, cy, face_r * 0.86f,
+                           rgba(0.29f, 0.31f, 0.37f, 1.0f));
+        const float pointer_angle = start_angle + sweep * t;
+        renderer.line(cx + std::cos(pointer_angle) * face_r * 0.28f,
+                      cy + std::sin(pointer_angle) * face_r * 0.28f,
+                      cx + std::cos(pointer_angle) * face_r * 0.86f,
+                      cy + std::sin(pointer_angle) * face_r * 0.86f,
+                      2.0f, kThemeTextLight);
+
+        if (!widget.label.empty()) {
+            const float label_w =
+                renderer.text_width(widget.label.c_str(), FontId::Small);
+            renderer.text(r.x + (r.w - label_w) * 0.5f, r.y + r.h + 3.0f,
+                          widget.label.c_str(), kThemeTextDim, FontId::Small);
+        }
+        break;
+    }
+
     case WidgetKind::TextField: {
         Color bg = kThemeButton;
         if (widget.focused) bg = kThemeButtonLight;
@@ -1382,12 +1565,39 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
 }
 
 void UI::draw_value_tip(Renderer &renderer, const Widget &widget) const {
-    if (widget.kind != WidgetKind::Slider || widget.vertical_slider) return;
     if (!widget.pressed &&
         frame_ - widget.value_tip_frame >= kValueTipFrames) return;
 
     char value_buf[48];
     slider_value_text(widget, value_buf, sizeof(value_buf));
+    std::string readout = value_buf;
+    if (!widget.unit.empty()) readout += widget.unit;
+
+    if (widget.kind == WidgetKind::Knob) {
+        const Rect &r = widget.rect;
+        const FontId tip_font = FontId::Mono;
+        const float tip_w = renderer.text_width(readout.c_str(), tip_font) + 12.0f;
+        const float tip_h = renderer.text_height(tip_font) + 8.0f;
+        float tip_x = r.x + (r.w - tip_w) * 0.5f;
+        float tip_y = r.y - tip_h - 3.0f;
+        if (screen_rect_.w > 0.0f) {
+            tip_x = std::max(screen_rect_.x,
+                             std::min(tip_x,
+                                      screen_rect_.x + screen_rect_.w - tip_w));
+        }
+        if (screen_rect_.h > 0.0f && tip_y < screen_rect_.y) {
+            tip_y = r.y + r.h + 18.0f;
+        }
+        const Rect tip = rect(tip_x, tip_y, tip_w, tip_h);
+        const Color tip_bg = rgba(kThemeBgDark.r, kThemeBgDark.g,
+                                  kThemeBgDark.b, 0.8f);
+        renderer.rectf_rounded(tip, tip_bg, kUiCornerRadius);
+        renderer.text(tip_x + 6.0f, tip_y + 4.0f, readout.c_str(),
+                      kThemeTextLight, tip_font);
+        return;
+    }
+
+    if (widget.kind != WidgetKind::Slider || widget.vertical_slider) return;
     const HorizontalSliderLayout layout =
         horizontal_slider_layout(widget, renderer);
 

@@ -86,8 +86,12 @@ Archetypes are distinct UI beasts, not cosmetic styles:
 
 - `nw:page` splits controls into tabs. Default page is `"Main"`.
 - `nw:group` creates a labeled group. **Every group label is shown** in the FX parameters area.
-- Within a group, controls flow in a flexbox-like row-major order: `nw:order` sets sequence, then `nw:column`/`nw:row` pins a cell when present. Wrapping happens at the available width.
-- Groups themselves wrap like flex items, with a minimum group width that keeps a knob readable.
+- Within a kind, `nw:order` sets sequence and `nw:column`/`nw:row` pins a cell when present. Kinds are grouped before applying order.
+- A group containing only continuous controls (knobs/faders) uses a compact grid of at most two columns; an unpaired final cell is centered so rows stay balanced.
+- A group containing both continuous and discrete controls puts continuous controls in the first column and discrete controls in the second column. Continuous controls stack vertically; discrete controls start at the top of their column.
+- Group width is measured from the widest column/region plus both paddings. Groups wrap like flex items with a wide, even inter-group gap so organized panels keep breathing room.
+- A control occupies a fixed-width cell. Its label belongs to that cell: labels wrap into lines instead of being ellipsized, and their measured height participates in row/box sizing.
+- A control label drops words already shown by its group heading (`"Osc 1 Wave"` becomes `"Wave"` inside `"Oscillator 1"`).
 - Groups with `nw:widget nw:fader` use a shared scale when they represent EQ bands.
 
 Example of a dense synth panel:

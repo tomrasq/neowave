@@ -1,6 +1,7 @@
 #ifndef NW_UI_H
 #define NW_UI_H
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -18,6 +19,7 @@ enum class WidgetKind {
     Toggle,
     Radio,
     Slider,
+    Knob,
     TextField,
     List,
     Menu,
@@ -106,6 +108,7 @@ enum class ListTrailingIcon {
 struct Widget {
     std::string id;
     std::string label;
+    std::string unit;
     std::string popup_id;
     Rect rect{};
     /* Optional viewport clip used by scrolling panels (empty = unclipped). */
@@ -124,6 +127,7 @@ struct Widget {
 
     bool value_bool = false;
     float value = 0.0f;
+    float default_value = 0.0f;
     float min_value = 0.0f;
     float max_value = 1.0f;
 
@@ -170,6 +174,9 @@ struct Widget {
     /* FX faders can request logarithmic travel and integer steps. */
     bool logarithmic = false;
     float step_value = 0.0f;
+    /* Knob drags are relative to the value/position captured on press. */
+    float drag_start_value = 0.0f;
+    bool drag_fine = false;
     /* Frame of the last value change; drives the transient slider tooltip. */
     int value_tip_frame = -1000;
     /* Pixel offset for lists. Wheel deltas apply immediately, so the visible
@@ -213,6 +220,14 @@ public:
                     std::function<void(Widget &)> on_change = {},
                     int precision = 2, bool logarithmic = false,
                     float step_value = 0.0f);
+    /* Knobs are a separate widget archetype: compact arc, relative vertical
+     * drag/wheel, Shift fine control, and double-click reset. */
+    Widget &knob(const char *id, const char *label, const char *unit, Rect r,
+                 float min_value, float max_value, float initial,
+                 float default_value,
+                 std::function<void(Widget &)> on_change = {},
+                 int precision = 2, bool logarithmic = false,
+                 float step_value = 0.0f);
     Widget &text_field(const char *id, const char *initial, Rect r,
                        std::function<void(Widget &)> on_change = {});
     Widget &text_field(const char *id, const char *initial, Rect r, FontId font,
@@ -272,7 +287,10 @@ public:
                        std::function<void()> fn);
     bool key_event(UiKey key, int mods = 0, bool press = true);
     bool text_event(const char *text);
-    bool wheel(float xoffset, float yoffset);
+    bool wheel(float xoffset, float yoffset, int mods = 0);
+    /* Knob wheel handling must run before scrollable panel handlers so a wheel
+     * over a knob does not also scroll the FX parameters. */
+    bool knob_wheel(float yoffset, int mods = 0);
 
     void focus(const char *id);
     const char *focused_id() const;
@@ -311,7 +329,9 @@ private:
     Widget &add_or_update(const Widget &spec, bool reset_value);
 
     void process_events();
+    bool set_numeric_value(Widget &widget, float value);
     void update_slider(Widget &widget, float mouse_x, float mouse_y);
+    void update_knob(Widget &widget, float mouse_y);
     void update_scrollbar(Widget &widget, float mouse_x, float mouse_y);
     void activate(Widget &widget);
     void handle_text_key(Widget &widget, UiKey key, int mods);
@@ -350,6 +370,8 @@ private:
     int captured_ = -1;
     int focused_ = -1;
     int pressed_row_ = -1;
+    int last_click_index_ = -1;
+    std::chrono::steady_clock::time_point last_click_time_{};
     float capture_x_ = 0.0f;
     float capture_y_ = 0.0f;
     bool any_changed_ = false;

@@ -349,6 +349,14 @@ void Renderer::gradient_v(const Rect &r, Color top, Color bottom) {
     }
 }
 
+void Renderer::quad(float x0, float y0, float x1, float y1,
+                    float x2, float y2, float x3, float y3, Color c) {
+    append({x0, y0, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
+    append({x1, y1, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
+    append({x2, y2, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
+    append({x3, y3, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
+}
+
 void Renderer::line(float x0, float y0, float x1, float y1,
                     float thickness, Color c) {
     const float dx = x1 - x0;
@@ -359,10 +367,8 @@ void Renderer::line(float x0, float y0, float x1, float y1,
     const float nx = (-dy / len) * (thickness * 0.5f);
     const float ny = ( dx / len) * (thickness * 0.5f);
 
-    append({x0 + nx, y0 + ny, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
-    append({x1 + nx, y1 + ny, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
-    append({x1 - nx, y1 - ny, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
-    append({x0 - nx, y0 - ny, 0.0f, 0.0f, c.r, c.g, c.b, c.a});
+    quad(x0 + nx, y0 + ny, x1 + nx, y1 + ny,
+         x1 - nx, y1 - ny, x0 - nx, y0 - ny, c);
 }
 
 void Renderer::glyph(float x, float y, char ch, Color c) {

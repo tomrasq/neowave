@@ -15,6 +15,9 @@ int main(int argc, char **argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+    /* Knob rings are curved geometry; without MSAA their edges and the
+     * segmented arc look stair-stepped even when the values are correct. */
+    glfwWindowHint(GLFW_SAMPLES, 4);
 
     GLFWwindow *window = glfwCreateWindow(1680, 940,
                                           "Neowave - Retained UI",

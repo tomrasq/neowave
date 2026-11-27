@@ -819,6 +819,18 @@ void declare_ui(App &app) {
                     widget->text_color = kThemeTextDim;
                 }
             };
+            auto add_wrapped_label = [&add_dim_label](
+                const std::string &id, const std::vector<std::string> &lines,
+                float x, float y, float w) {
+                for (std::size_t line = 0; line < lines.size(); ++line) {
+                    add_dim_label(
+                        (id + ".line." + std::to_string(line)).c_str(),
+                        lines[line].c_str(),
+                        rect(x, y + static_cast<float>(line) * kFxLabelLineH,
+                             w, kFxLabelLineH),
+                        FontId::Small);
+                }
+            };
             char chain_label[64];
             std::snprintf(chain_label, sizeof(chain_label), "FX CHAIN (%zu/%d)",
                           chain->size(), MAX_TRACK_FX);
@@ -943,31 +955,50 @@ void declare_ui(App &app) {
                     controls = fx_collect_ui_controls(app.renderer, *desc, *fx,
                                                       avail_w, file_label);
                 }
-                std::size_t fader_end = 0;
-                while (fader_end < controls.size() &&
-                       controls[fader_end].kind == FxUiControlKind::Fader) {
-                    ++fader_end;
+                bool grouped = false;
+                if (desc) {
+                    for (const FxControlDesc &control : desc->controls) {
+                        if (!control.hidden &&
+                            (!control.group.empty() ||
+                             control.widget != FxWidgetKind::Default)) {
+                            grouped = true;
+                            break;
+                        }
+                    }
                 }
-                const bool has_discrete = fader_end < controls.size();
-                const float fader_area = fader_end > 0 && has_discrete
-                    ? static_cast<float>(static_cast<int>(avail_w) * 70 / 100)
-                    : avail_w;
-                fx_layout_fader_cards(controls, 0, fader_end, 0.0f, fader_area,
-                                      kFxFaderGap);
-                /* Start the discrete group at the real end of the fader row
-                 * instead of the reserved fader area, which can leave a large
-                 * empty gutter when there are only a few faders. */
-                /* Use the widest fader row, not the last card: faders can wrap
-                 * onto several rows, and the final row may be short. Starting
-                 * discrete controls after the last card would then overlap the
-                 * longer rows above it. */
-                const float fader_group_right =
-                    fx_fader_group_right(controls, 0, fader_end);
-                if (has_discrete) {
-                    const float discrete_x = fader_group_right + kFxGroupGap;
-                    fx_layout_discrete_controls(
-                        controls, fader_end, controls.size(), discrete_x,
-                        std::max(40.0f, avail_w - discrete_x), kFxControlGap);
+                std::vector<FxUiGroup> groups;
+                if (grouped) {
+                    groups = fx_layout_grouped_controls(app.renderer, controls,
+                                                        avail_w);
+                } else {
+                    std::stable_partition(
+                        controls.begin(), controls.end(),
+                        [](const FxUiControl &item) {
+                            return item.kind == FxUiControlKind::Fader;
+                        });
+                    std::size_t fader_end = 0;
+                    while (fader_end < controls.size() &&
+                           controls[fader_end].kind == FxUiControlKind::Fader) {
+                        ++fader_end;
+                    }
+                    const bool has_discrete = fader_end < controls.size();
+                    const float fader_area = fader_end > 0 && has_discrete
+                        ? static_cast<float>(static_cast<int>(avail_w) * 70 / 100)
+                        : avail_w;
+                    fx_layout_fader_cards(controls, 0, fader_end, 0.0f,
+                                          fader_area, kFxFaderGap);
+                    /* Use the widest fader row, not the last card: faders can
+                     * wrap onto several rows, and the final row may be short. */
+                    const float fader_group_right =
+                        fx_fader_group_right(controls, 0, fader_end);
+                    if (has_discrete) {
+                        const float discrete_x =
+                            fader_group_right + kFxGroupGap;
+                        fx_layout_discrete_controls(
+                            controls, fader_end, controls.size(), discrete_x,
+                            std::max(40.0f, avail_w - discrete_x),
+                            kFxControlGap);
+                    }
                 }
 
                 float param_content_h = 0.0f;
@@ -1000,6 +1031,23 @@ void declare_ui(App &app) {
                 const float scale_button_h =
                     app.renderer.text_height(FontId::Small) + 2.0f * kFxButtonPadY;
 
+                /* Every annotated group label is drawn, including groups that
+                 * contain only one control. Labels are disabled widgets, so they
+                 * never steal clicks or wheel events from the controls. */
+                for (std::size_t g = 0; g < groups.size(); ++g) {
+                    const FxUiGroup &group = groups[g];
+                    if (group.label.empty()) continue;
+                    const std::string label_id =
+                        id_prefix + "group." + std::to_string(g) + "." +
+                        group.label;
+                    add_dim_label(
+                        label_id.c_str(), group.label.c_str(),
+                        rect(origin_x + group.label_x,
+                             origin_y + group.label_y,
+                             group.label_w, group.label_h),
+                        FontId::Medium);
+                }
+
                 for (std::size_t i = 0; i < controls.size(); ++i) {
                     const FxUiControl &item = controls[i];
                     const FxControlDesc *control = item.control;
@@ -1016,16 +1064,14 @@ void declare_ui(App &app) {
                             10.0f;
                         const float track_y =
                             origin_y + item.y + kFxFaderTopMargin;
-                        const float track_h =
-                            item.h - kFxFaderTopMargin - kFxFaderBottomMargin;
+                        const float track_h = kFxFaderCardHeight -
+                                              kFxFaderTopMargin -
+                                              kFxFaderBottomMargin;
                         const Rect track =
                             rect(track_x, track_y, kFxFaderWidth, track_h);
                         const int precision = control->logarithmic ? 0 : -3;
-                        const std::string caption = fx_ellipsize(
-                            app.renderer, control->name,
-                            kFxFaderCardWidth - 4.0f);
                         ui.vslider(
-                            id.c_str(), caption.c_str(),
+                            id.c_str(), "",
                             track,
                             control->min_value, control->max_value, current,
                             [&app, fx, control](Widget &widget) {
@@ -1033,6 +1079,35 @@ void declare_ui(App &app) {
                             },
                             precision, control->logarithmic,
                             control->step_value);
+                        add_wrapped_label(
+                            id + ".label", item.label_lines,
+                            origin_x + item.x,
+                            track_y + track_h + kFxLabelGapY, item.w);
+                        break;
+                    }
+                    case FxUiControlKind::Knob: {
+                        const float current =
+                            port_value_for(*control, control->default_value);
+                        const float diameter =
+                            std::min(kFxKnobCellW - 8.0f, item.w - 4.0f);
+                        const Rect box =
+                            rect(origin_x + item.x +
+                                     (item.w - diameter) * 0.5f,
+                                 origin_y + item.y, diameter, diameter);
+                        ui.knob(
+                            id.c_str(), "",
+                            control->unit.c_str(), box,
+                            control->min_value, control->max_value, current,
+                            control->default_value,
+                            [&app, fx, control](Widget &widget) {
+                                set_fx_port(app, fx, *control, widget.value);
+                            },
+                            -3, control->logarithmic, control->step_value);
+                        add_wrapped_label(
+                            id + ".label", item.label_lines,
+                            origin_x + item.x,
+                            origin_y + item.y + diameter + kFxLabelGapY,
+                            item.w);
                         break;
                     }
                     case FxUiControlKind::Toggle: {
@@ -1042,7 +1117,7 @@ void declare_ui(App &app) {
                             rect(origin_x + item.x, origin_y + item.y,
                                  item.w, 24.0f);
                         ui.toggle(
-                            id.c_str(), control->name.c_str(),
+                            id.c_str(), item.label.c_str(),
                             box,
                             current > 0.5f, kThemeAccent,
                             [&app, fx, control](Widget &widget) {
@@ -1054,13 +1129,11 @@ void declare_ui(App &app) {
                     case FxUiControlKind::Scale: {
                         const float current =
                             port_value_for(*control, control->default_value);
-                        const Rect caption =
-                            rect(origin_x + item.x, origin_y + item.y,
-                                 item.w, 18.0f);
-                        add_dim_label(
-                            (id + ".value").c_str(),
-                            (control->name + ": " + fx_format_g(current)).c_str(),
-                            caption, FontId::Small);
+                        const float label_h = static_cast<float>(
+                            item.label_lines.size()) * kFxLabelLineH;
+                        add_wrapped_label(
+                            id + ".label", item.label_lines,
+                            origin_x + item.x, origin_y + item.y, item.w);
                         float width = 0.0f;
                         for (const FxScalePointDesc &point : control->scale_points) {
                             width = std::max(width,
@@ -1068,7 +1141,7 @@ void declare_ui(App &app) {
                         }
                         width = std::max(kFxFaderWidth,
                                          std::min(width, item.w - 4.0f));
-                        float y = origin_y + item.y + 20.0f;
+                        float y = origin_y + item.y + label_h + kFxLabelGapY;
                         for (const FxScalePointDesc &point : control->scale_points) {
                             const Rect box =
                                 rect(origin_x + item.x, y, width,
@@ -1089,10 +1162,9 @@ void declare_ui(App &app) {
                         break;
                     }
                     case FxUiControlKind::Label: {
-                        const Rect box =
-                            rect(origin_x + item.x, origin_y + item.y,
-                                 item.w, 20.0f);
-                        add_dim_label(id.c_str(), control->name.c_str(), box);
+                        add_wrapped_label(
+                            id, item.label_lines,
+                            origin_x + item.x, origin_y + item.y, item.w);
                         break;
                     }
                     case FxUiControlKind::File: {
