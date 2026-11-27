@@ -77,6 +77,12 @@ void nw_audio_seek_midi_preview(NwAudioEngine *engine, int start_tick);
 bool nw_audio_preview_active(const NwAudioEngine *engine);
 int nw_audio_preview_tick(const NwAudioEngine *engine);
 
+/* Short one-shot audition of a single pitch through the given track's FX
+ * chain. Independent of preview and transport; repeated calls simply restart
+ * the one-shot. Audio-thread safe to call from the UI thread. */
+void nw_audio_audition_note(NwAudioEngine *engine, uint64_t track_id,
+                            int pitch, int velocity);
+
 /* Recording. The UI allocates capture rings for the armed tracks, tells the
  * audio thread to start/stop, then drains the rings into ClipModel audio data.
  * Capture is allocation-free on the audio thread. With JACK, an armed track

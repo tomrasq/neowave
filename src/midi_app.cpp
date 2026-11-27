@@ -60,6 +60,10 @@ void handle_midi_input_result(App &app, const MidiInputResult &result) {
         reset_midi_preview(app);
     }
     if (result.seek_preview) seek_midi_preview(app, result.seek_tick);
+    if (result.audition && app.midi && app.audio) {
+        nw_audio_audition_note(app.audio, app.midi->track_id(),
+                               result.audition_pitch, 100);
+    }
 }
 
 void handle_midi_key_result(App &app, const MidiKeyResult &result) {
@@ -162,6 +166,12 @@ void bounce_midi_context_clip(App &app) {
 
 bool detect_double_click_midi(App &app, float x, float y) {
     if (app.midi && app.midi->is_open()) return false;
+    /* Callbacks run on every GLFW press, including two taps that land inside
+     * one rendered frame. Mirror the frame loop's click-consumption rules so a
+     * press over a widget or popup never reaches the arrangement. */
+    if (app.ui.any_popup_open() || app.ui.hovered_widget() != nullptr) return false;
+    if (app.files.open && point_in(app.layout.file_browser, x, y)) return false;
+
     const ClipHit hit = hit_test_clip(app, x, y);
     if (!hit.valid()) return false;
     const ClipModel *clip = find_clip_model(app, hit.track_id, hit.clip_id);
@@ -171,7 +181,7 @@ bool detect_double_click_midi(App &app, float x, float y) {
     const bool again =
         app.midi_ui.last_click_track_id == hit.track_id &&
         app.midi_ui.last_click_clip_id == hit.clip_id &&
-        now - app.midi_ui.last_click_time <= 0.35;
+        now - app.midi_ui.last_click_time <= 0.50;
     app.midi_ui.last_click_time = now;
     app.midi_ui.last_click_track_id = hit.track_id;
     app.midi_ui.last_click_clip_id = hit.clip_id;
@@ -179,6 +189,8 @@ bool detect_double_click_midi(App &app, float x, float y) {
 
     app.midi_ui.last_click_track_id = kInvalidStableId;
     app.midi_ui.last_click_clip_id = kInvalidStableId;
+    /* The first press may have started a clip drag before this press arrived. */
+    cancel_active_gestures(app);
     open_midi_editor(app, hit.track_id, hit.clip_id);
     return true;
 }

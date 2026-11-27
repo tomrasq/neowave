@@ -15,6 +15,10 @@ void mouse_button_callback(GLFWwindow *window, int button, int action,
         float y = 0.0f;
         if (frame_mouse_position(window, *app, &x, &y)) {
             handle_file_browser_press(*app, x, y, glfwGetTime());
+            /* Detect on the press event itself: two fast taps can both happen
+             * between frames, and the polled per-frame click would only see
+             * one of them. */
+            detect_double_click_midi(*app, x, y);
         }
         return;
     }

@@ -97,6 +97,7 @@ bool MidiEditor::open(StableId track_id, StableId clip_id) {
     cursor_tick_ = 0;
     playhead_tick_ = 0;
     hover_note_id_ = kInvalidStableId;
+    hover_pitch_ = -1;
     selection_.clear();
     clipboard_.clear();
     clipboard_tick_ = -1;
@@ -125,6 +126,7 @@ void MidiEditor::close() {
     undo_.clear();
     redo_.clear();
     hover_note_id_ = kInvalidStableId;
+    hover_pitch_ = -1;
     cursor_tick_ = 0;
     playhead_tick_ = 0;
     velocity_text_ = "100";
@@ -408,6 +410,15 @@ MidiInputResult MidiEditor::mouse_down(float x, float y) {
         return result;
     }
 
+    /* Piano keys audition a single pitch; they are not part of the note grid. */
+    if (x >= window_.x && x < window_.x + kMidiKeyWidth &&
+        y >= grid_.y && y < grid_.y + grid_.h) {
+        hover_pitch_ = pitch_at_y(y);
+        result.audition = true;
+        result.audition_pitch = hover_pitch_;
+        return result;
+    }
+
     if (x < grid_.x || x >= grid_.x + grid_.w ||
         y < grid_.y || y >= grid_.y + grid_.h) {
         result.consumed = false;
@@ -484,6 +495,10 @@ MidiInputResult MidiEditor::mouse_move(float x, float y) {
     }
 
     cursor_tick_ = tick_at_x(x);
+    const bool over_keys =
+        x >= window_.x && x < window_.x + kMidiKeyWidth &&
+        y >= grid_.y && y < grid_.y + grid_.h;
+    hover_pitch_ = over_keys ? pitch_at_y(y) : -1;
     bool resize = false;
     const MidiNote *hovered = note_at(x, y, &resize);
     hover_note_id_ = hovered ? hovered->id : kInvalidStableId;
@@ -797,23 +812,33 @@ void draw_midi_editor(Renderer &renderer, const MidiEditor &editor,
                        kThemeBgDark);
     }
 
-    /* Piano keys cover C2..C7; black keys use the darker lane color. */
+    /* Piano keys cover C0..C7; black keys use the darker lane color. Clip to
+     * the grid so rows scrolled above the visible lane area cannot paint over
+     * the ruler or the top toolbar. */
+    renderer.scissor(rect(window.x, grid.y, kMidiKeyWidth, grid.h));
     for (int pitch = kMidiMaxPitch; pitch >= kMidiMinPitch; --pitch) {
         const float y = editor.y_of_pitch(pitch);
-        if (y + kMidiRowHeight < window.y || y > window.y + window.h) continue;
+        if (y + kMidiRowHeight < grid.y || y > grid.y + grid.h) continue;
         const Rect key = rect(window.x, y, kMidiKeyWidth, kMidiRowHeight - 1.0f);
-        renderer.rectf(key,
-                       is_black_key(pitch) ? kThemeBgMedium : kThemeBgLight);
-        if (pitch % 12 == 0) {
+        const bool hovered_key = pitch == editor.hover_pitch();
+        renderer.rectf(key, hovered_key ? kThemeAccentBlue :
+                       (is_black_key(pitch) ? kThemeBgMedium : kThemeBgLight));
+        if (hovered_key || pitch % 12 == 0) {
             char label[16];
             midi_note_name(pitch, label, sizeof(label));
             renderer.text(key.x + 4.0f,
                           key.y + (key.h - renderer.text_height(FontId::Small)) * 0.5f,
-                          label, kThemeText, FontId::Small);
+                          label, hovered_key ? kThemeBgDark : kThemeText,
+                          FontId::Small);
         }
     }
 
     renderer.scissor(grid);
+    if (editor.hover_pitch() >= 0) {
+        const float hy = editor.y_of_pitch(editor.hover_pitch());
+        renderer.rectf(rect(grid.x, hy, grid.w, kMidiRowHeight - 1.0f),
+                       kThemeSelectionFill);
+    }
 
     for (int pitch = kMidiMinPitch; pitch <= kMidiMaxPitch; ++pitch) {
         const float y = editor.y_of_pitch(pitch);

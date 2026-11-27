@@ -89,6 +89,16 @@ struct NwAudioEngine {
     NwMidiHeld preview_held;
     bool preview_panic_pending;
 
+    /* Short one-shot piano-key audition. The id is published by command
+     * processing; the remaining fields are audio-thread-only. */
+    _Atomic uint64_t audition_track_id;
+    int64_t audition_frames_left;
+    bool audition_note_on_sent;
+    bool audition_release_pending;
+    uint8_t audition_pitch;
+    uint8_t audition_velocity;
+    uint8_t audition_release_pitch;
+
     /* Audio-thread recording state and UI-owned capture rings. */
     _Atomic int recording;
     NwCaptureSlot capture_slots[NW_AUDIO_MAX_TRACKS];
@@ -117,6 +127,8 @@ struct NwAudioEngine {
     float track_r[NW_AUDIO_MAX_RENDER_FRAMES];
     float preview_l[NW_AUDIO_MAX_RENDER_FRAMES];
     float preview_r[NW_AUDIO_MAX_RENDER_FRAMES];
+    float audition_l[NW_AUDIO_MAX_RENDER_FRAMES];
+    float audition_r[NW_AUDIO_MAX_RENDER_FRAMES];
     float metronome_l[NW_AUDIO_MAX_RENDER_FRAMES];
     float metronome_r[NW_AUDIO_MAX_RENDER_FRAMES];
     float monitor_l[NW_AUDIO_MAX_RENDER_FRAMES];
@@ -731,6 +743,30 @@ static void process_commands(NwAudioEngine *engine) {
             nw_midi_held_reset(&engine->preview_held);
             engine->preview_panic_pending = true;
             break;
+        case NW_AUDIO_CMD_AUDITION_NOTE: {
+            int pitch = command.payload.audition.pitch;
+            int velocity = command.payload.audition.velocity;
+            atomic_store_explicit(&engine->audition_track_id,
+                                  command.target_id, memory_order_relaxed);
+            /* Retriggering must release the previous voice; otherwise its
+             * scheduled note-off is replaced and the note hangs. */
+            if (engine->audition_note_on_sent &&
+                engine->audition_frames_left > 0) {
+                engine->audition_release_pitch = engine->audition_pitch;
+                engine->audition_release_pending = true;
+            }
+            if (pitch < 0) pitch = 0;
+            if (pitch > 127) pitch = 127;
+            if (velocity < 1) velocity = 1;
+            if (velocity > 127) velocity = 127;
+            engine->audition_pitch = (uint8_t)pitch;
+            engine->audition_velocity = (uint8_t)velocity;
+            engine->audition_frames_left =
+                (int64_t)effective_rate(engine, current_project(engine)) * 180 /
+                1000;
+            engine->audition_note_on_sent = false;
+            break;
+        }
         case NW_AUDIO_CMD_SET_RECORDING:
             atomic_store_explicit(&engine->recording,
                                   command.payload.record.recording ? 1 : 0,
@@ -1160,6 +1196,9 @@ static void render_preview(NwAudioEngine *engine, const NwRtProject *project,
 
 static void render_impl(NwAudioEngine *engine, float *left, float *right,
                         uint32_t frames, uint32_t event_offset);
+static void render_audition(NwAudioEngine *engine, const NwRtProject *project,
+                            uint32_t frames, uint32_t event_offset,
+                            float *left, float *right);
 
 void nw_audio_render(NwAudioEngine *engine, float *left, float *right,
                      uint32_t frames) {
@@ -1315,6 +1354,10 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
     store_peak_max(&engine->ui_peak_l, peak_l);
     store_peak_max(&engine->ui_peak_r, peak_r);
 
+    /* Audition is a monitoring aid like the metronome: not captured, not
+     * metered, and mixed in after the normal bus processing. */
+    render_audition(engine, project, frames, event_offset, left, right);
+
     if (left && right && frames > 0) {
         for (uint32_t f = 0; f < frames; ++f) {
             left[f] += engine->metronome_l[f];
@@ -1325,6 +1368,96 @@ static void render_impl(NwAudioEngine *engine, float *left, float *right,
     atomic_store_explicit(&engine->completed_generation, rendered_generation,
                           memory_order_release);
     publish_status(engine, project, peak_l, peak_r);
+}
+
+static const NwRtTrack *find_audition_track(const NwAudioEngine *engine,
+                                            const NwRtProject *project) {
+    if (!project) return NULL;
+    const uint64_t id = atomic_load_explicit(&engine->audition_track_id,
+                                             memory_order_relaxed);
+    if (id == 0) return NULL;
+    for (uint32_t i = 0; i < project->track_count && i < NW_AUDIO_MAX_TRACKS; ++i) {
+        if (project->tracks[i].id == id) return &project->tracks[i];
+    }
+    return NULL;
+}
+
+/* A single fixed-length piano-key audition. It is mixed in after the normal
+ * bus processing, so transport, preview, capture and metering are untouched;
+ * its note-off is scheduled in the same batch when the note fits one buffer. */
+static void render_audition(NwAudioEngine *engine, const NwRtProject *project,
+                            uint32_t frames, uint32_t event_offset,
+                            float *left, float *right) {
+    const int64_t remaining = engine->audition_frames_left;
+    if (remaining <= 0 || !project || !left || !right || frames == 0) return;
+    const uint32_t count = frames < (uint32_t)remaining
+                               ? frames : (uint32_t)remaining;
+
+    memset(engine->audition_l, 0, sizeof(float) * count);
+    memset(engine->audition_r, 0, sizeof(float) * count);
+
+    NwMidiBatch events;
+    nw_midi_batch_clear(&events);
+    if (engine->audition_release_pending) {
+        /* Order 2 sorts before a note-on at the same frame, so retriggering
+         * the same pitch cannot cancel its own note-on. */
+        nw_midi_batch_add(&events, event_offset, 0x80,
+                          engine->audition_release_pitch, 0,
+                          NW_MIDI_ORDER_PANIC_OFF);
+        engine->audition_release_pending = false;
+    }
+    if (!engine->audition_note_on_sent) {
+        nw_midi_batch_add(&events, event_offset, 0x90,
+                          engine->audition_pitch,
+                          engine->audition_velocity,
+                          NW_MIDI_ORDER_NOTE_ON);
+    }
+    if (remaining <= (int64_t)frames) {
+        nw_midi_batch_add(&events,
+                          event_offset + (uint32_t)remaining - 1,
+                          0x80, engine->audition_pitch, 0,
+                          NW_MIDI_ORDER_NOTE_OFF);
+    }
+    nw_midi_batch_sort(&events);
+
+    const NwRtTrack *track = find_audition_track(engine, project);
+    if (track && track->fx.process && events.count > 0) {
+        NwMidiBatch fx_events;
+        nw_midi_batch_clear(&fx_events);
+        for (uint32_t i = 0; i < events.count; ++i) {
+            uint32_t local = events.events[i].frame >= event_offset
+                                 ? events.events[i].frame - event_offset
+                                 : 0;
+            if (local >= count) local = count - 1;
+            nw_midi_batch_add(&fx_events, local, events.events[i].status,
+                              events.events[i].pitch,
+                              events.events[i].velocity,
+                              events.events[i].order);
+        }
+        nw_midi_batch_sort(&fx_events);
+        track->fx.process(track->fx.runtime, engine->audition_l,
+                          engine->audition_r, count, fx_events.events,
+                          fx_events.count);
+    }
+
+    if (track) {
+        float volume = track->volume;
+        float vol_l = track->vol_l;
+        float vol_r = track->vol_r;
+        bool muted = false;
+        bool solo = false;
+        apply_mix_override(engine, track, &volume, &vol_l, &vol_r, &muted,
+                           &solo);
+        /* An explicit key audition ignores mute/solo, like clip preview. */
+        const float master = effective_master(engine, project);
+        for (uint32_t f = 0; f < count; ++f) {
+            left[f] += engine->audition_l[f] * volume * vol_l * master;
+            right[f] += engine->audition_r[f] * volume * vol_r * master;
+        }
+    }
+
+    engine->audition_note_on_sent = true;
+    engine->audition_frames_left = remaining - (int64_t)count;
 }
 
 #ifdef NW_HAVE_JACK
@@ -1402,6 +1535,7 @@ static NwAudioEngine *create_engine(bool allow_jack) {
     atomic_init(&engine->preview_track_id, 0);
     atomic_init(&engine->preview_clip_id, 0);
     atomic_init(&engine->preview_frame, 0);
+    atomic_init(&engine->audition_track_id, 0);
     atomic_init(&engine->recording, 0);
     atomic_init(&engine->ui_peak_l, 0.0f);
     atomic_init(&engine->ui_peak_r, 0.0f);
@@ -1655,6 +1789,17 @@ int nw_audio_preview_tick(const NwAudioEngine *engine) {
     const int64_t frame = atomic_load_explicit(&engine->preview_frame,
                                                memory_order_relaxed);
     return preview_frames_to_tick(engine, current_project(engine), frame);
+}
+
+void nw_audio_audition_note(NwAudioEngine *engine, uint64_t track_id,
+                            int pitch, int velocity) {
+    if (!engine) return;
+    NwAudioCommand command = {0};
+    command.kind = NW_AUDIO_CMD_AUDITION_NOTE;
+    command.target_id = track_id;
+    command.payload.audition.pitch = pitch;
+    command.payload.audition.velocity = velocity;
+    nw_audio_enqueue_command(engine, &command);
 }
 
 bool nw_audio_prepare_capture(NwAudioEngine *engine, const uint64_t *track_ids,

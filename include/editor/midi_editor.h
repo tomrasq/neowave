@@ -18,7 +18,7 @@ namespace nw {
 /* Editor-local MIDI note editor. All note identity is StableId based: the
  * selection, gesture anchors, undo snapshots and clipboard never refer to a
  * note by its position in ClipModel::notes. */
-constexpr int kMidiMinPitch = 36;  /* C2 */
+constexpr int kMidiMinPitch = 12;  /* C0 */
 constexpr int kMidiMaxPitch = 96;  /* C7 */
 constexpr float kMidiPxPerBeat = 120.0f;
 constexpr float kMidiRowHeight = 16.0f;
@@ -51,6 +51,8 @@ struct MidiInputResult {
     EditFlags flags = kEditNone;
     bool seek_preview = false;
     int seek_tick = 0;
+    bool audition = false;
+    int audition_pitch = 0;
 };
 
 struct MidiKeyResult {
@@ -131,6 +133,7 @@ public:
     const std::string &velocity_text() const { return velocity_text_; }
     void set_velocity_text(const std::string &text) { velocity_text_ = text; }
     bool has_selection() const { return !selection_.empty(); }
+    int hover_pitch() const { return hover_pitch_; }
     StableId hover_note_id() const { return hover_note_id_; }
     StableId gesture_note_id() const { return gesture_note_id_; }
     MidiGesture gesture() const { return gesture_; }
@@ -215,6 +218,7 @@ private:
     float band_x1_ = 0.0f;
     float band_y1_ = 0.0f;
     StableId hover_note_id_ = kInvalidStableId;
+    int hover_pitch_ = -1;
     int cursor_tick_ = 0;
     int playhead_tick_ = 0;
 };
