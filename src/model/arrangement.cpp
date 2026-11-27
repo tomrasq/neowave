@@ -537,7 +537,7 @@ void Arrangement::set_scroll_beats(float value) {
     hscroll_.set(value);
 }
 
-void Arrangement::add_scroll_beats_smooth(float delta) {
+void Arrangement::add_scroll_beats(float delta) {
     hscroll_.set_bounds(0.0f, total_beats() - 4.0f);
     hscroll_.add(delta);
 }
@@ -547,7 +547,7 @@ void Arrangement::set_vertical_scroll(float value, float view_height) {
     vscroll_.set(value);
 }
 
-void Arrangement::add_vertical_scroll_smooth(float delta, float view_height) {
+void Arrangement::add_vertical_scroll(float delta, float view_height) {
     vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
     vscroll_.add(delta);
 }
@@ -559,14 +559,6 @@ float Arrangement::max_vertical_scroll(float view_height) const {
 void Arrangement::clamp_scroll(int view_width, float view_height) {
     hscroll_.set_bounds(0.0f, max_scroll_beats(view_width));
     vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
-}
-
-bool Arrangement::update_smooth_scroll(int view_width, float view_height) {
-    hscroll_.set_bounds(0.0f, max_scroll_beats(view_width));
-    vscroll_.set_bounds(0.0f, max_vertical_scroll(view_height));
-    hscroll_.update();
-    vscroll_.update();
-    return hscroll_.settling() || vscroll_.settling();
 }
 
 void draw_static_scene(Renderer &renderer, const Arrangement &arrangement,

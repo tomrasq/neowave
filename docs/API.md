@@ -128,7 +128,7 @@ MidiEditor(ProjectModel *project);
 bool open(StableId track_id, StableId clip_id);
 void close();
 void layout(int width, int height);
-void ease_scroll();
+void wheel(double yoffset, bool shift);
 MidiInputResult mouse_down(float x, float y);
 MidiInputResult mouse_move(float x, float y);
 MidiInputResult mouse_up(float x, float y);

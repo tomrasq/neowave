@@ -253,16 +253,28 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     float fy = 0.0f;
     frame_mouse_position(window, *app, &fx, &fy);
 
+    /* Input acceleration turns repeated device deltas into more pixels without
+     * adding visual easing. Each accelerated value is applied immediately. */
+    const double now = glfwGetTime();
+    const float wheel_x =
+        app->wheel_accel_x.step(static_cast<float>(xoffset), now);
+    const float wheel_y =
+        app->wheel_accel_y.step(static_cast<float>(yoffset), now);
+
     /* All scrollable surfaces use natural wheel direction: wheel-up moves
-     * toward earlier content. The FX panel itself scrolls in pixels, as in
-     * the legacy microui container. */
+     * toward earlier content. */
+    if (app->ui.popup_open("fx.rack") &&
+        point_in(fx_params_rect(*app), fx, fy)) {
+        fx_scroll_params(*app, wheel_y);
+        return;
+    }
+
     if (app->ui.popup_open("fx.rack") &&
         point_in(fx_plugins_rect(*app), fx, fy)) {
         const FxPluginGrid grid = fx_plugin_grid(*app);
-        const float delta = yoffset > 0.0 ? -4.0f
-                            : (yoffset < 0.0 ? 4.0f : 0.0f);
-        app->fx.plugin_scroll_target_px = std::max(
-            0.0f, std::min(app->fx.plugin_scroll_target_px + delta,
+        const float delta = -wheel_y;
+        app->fx.plugin_scroll_px = std::max(
+            0.0f, std::min(app->fx.plugin_scroll_px + delta,
                            static_cast<float>(grid.scroll_max_px)));
         return;
     }
@@ -271,11 +283,11 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
         const bool shift =
             glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
             glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
-        app->midi->wheel(yoffset, shift);
+        app->midi->wheel(wheel_y, shift);
         return;
     }
 
-    if (app->ui.wheel(xoffset, yoffset)) return;
+    if (app->ui.wheel(wheel_x, wheel_y)) return;
     if (!app->editor || app->ui.any_popup_open()) return;
 
     const Rect &a = app->layout.arrange;
@@ -304,15 +316,13 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
                ((glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
                  glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS) &&
                 yoffset != 0.0)) {
-        const float units = xoffset != 0.0 ? static_cast<float>(xoffset)
-                                           : static_cast<float>(yoffset);
-        const float pan = units * 40.0f / arr.pixels_per_beat();
-        arr.add_scroll_beats_smooth(-pan);
-    } else if (yoffset != 0.0 &&
+        const float units = wheel_x != 0.0f ? wheel_x : wheel_y;
+        const float pan = units / arr.pixels_per_beat();
+        arr.add_scroll_beats(-pan);
+    } else if (wheel_y != 0.0f &&
                (point_in(a, fx, fy) ||
                 point_in(app->layout.track_headers, fx, fy))) {
-        arr.add_vertical_scroll_smooth(
-            -static_cast<float>(yoffset) * arr.track_height(0) * 0.5f, a.h);
+        arr.add_vertical_scroll(-wheel_y, a.h);
     } else {
         return;
     }

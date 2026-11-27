@@ -63,7 +63,7 @@ GLFW input ──> callbacks ──> UI widgets ──> app actions ──> Edit
 | `src/audio/` | C engine, MIDI batches, commands, snapshots, LV2 host, bounce | model, bridge |
 | `src/io/` | JSON/WAV read and write, mixdown, recent projects | model |
 | `src/render/` | batched GL primitive/text renderer, FBO cache, asset lookup | UI modules |
-| `src/ui/` | retained widgets, layout, theme, overlay, smooth scroll | render, app |
+| `src/ui/` | retained widgets, layout, theme, overlay, accelerated linear scroll | render, app |
 | `src/core/` | JSON parser/writer | io |
 
 ## Application layer
@@ -93,7 +93,8 @@ one `App` layout through `src/app_internal.h`:
 2. Advance the audio backend, reclaim retired snapshots, refresh JACK inputs
    and drain recording capture.
 3. Read the audio status snapshot and compute the displayed playhead time.
-4. Route raw pointer input to the open MIDI editor, then ease scroll targets.
+4. Route raw pointer input to the open MIDI editor; wheel deltas are accelerated
+   and applied immediately, without visual easing.
 5. Declare the retained UI (`declare_ui`) and resolve click consumption.
 6. Apply unconsumed arrangement gestures, autoscroll and static-layer rebuilds.
 7. Draw: cached FBO or immediate static scene, then overlay widgets, then swap.

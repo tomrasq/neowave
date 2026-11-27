@@ -172,9 +172,9 @@ struct Widget {
     float step_value = 0.0f;
     /* Frame of the last value change; drives the transient slider tooltip. */
     int value_tip_frame = -1000;
-    int list_scroll = 0;
-    /* Eased view of list_scroll so wheel scrolling glides into place. */
-    float list_scroll_visual = 0.0f;
+    /* Pixel offset for lists. Wheel deltas apply immediately, so the visible
+     * rows can start at any offset instead of snapping to whole rows. */
+    float list_scroll_px = 0.0f;
 
     std::function<void(Widget &)> on_change;
     /* Custom widgets opt out of hit testing and paint through this callback. */
@@ -244,8 +244,8 @@ public:
 
     void set_toggle(const char *id, bool value);
     void set_text(const char *id, const std::string &text);
-    void set_list_scroll(const char *id, int scroll);
-    int list_scroll(const char *id) const;
+    void set_list_scroll(const char *id, float scroll_px);
+    float list_scroll(const char *id) const;
     /* Returns the visible/scrolled list row under a point, or -1. */
     int list_row_at(const char *id, float x, float y) const;
     /* Returns the row whose trailing glyph is under a point, or -1. */
