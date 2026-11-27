@@ -1239,10 +1239,24 @@ void declare_ui(App &app) {
     }
 
     if (!app.status.empty() && glfwGetTime() < app.status_until) {
-        const float width = std::min(520.0f, toolbar.w - 40.0f);
-        ui.button("status.toast", app.status.c_str(),
-                  rect(toolbar.w * 0.5f - width * 0.5f,
-                       toolbar.h + 8.0f, width, 26.0f));
+        const float max_width = toolbar.w - 40.0f;
+        ui.custom("status.toast",
+                  rect(toolbar.w * 0.5f - max_width * 0.5f,
+                       toolbar.h + 8.0f, max_width, 26.0f),
+                  [&app, max_width](Renderer &renderer, const Rect &area) {
+                      const FontId font = FontId::Small;
+                      const float text_w =
+                          renderer.text_width(app.status.c_str(), font);
+                      const float box_w = std::min(max_width, text_w + 20.0f);
+                      const float box_h = renderer.text_height(font) + 12.0f;
+                      const Rect box = rect(
+                          area.x + (area.w - box_w) * 0.5f, area.y,
+                          box_w, box_h);
+                      renderer.rectf_rounded(box, kThemeToastBg,
+                                             kUiCornerRadius);
+                      renderer.text(box.x + 10.0f, box.y + 6.0f,
+                                    app.status.c_str(), kThemeTextLight, font);
+                  });
         if (Widget *widget = ui.find("status.toast")) widget->enabled = false;
     }
 

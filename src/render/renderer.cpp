@@ -170,7 +170,7 @@ bool Renderer::init_fonts(std::string *error) {
         {FontId::SmallButton, "Inter_24pt-Regular.ttf", 15},
         {FontId::Medium, "Inter_24pt-Regular.ttf", 20},
         {FontId::Large, "Inter_24pt-Regular.ttf", 32},
-        {FontId::MonoClock, "JetBrainsMono-Regular.ttf", 24},
+        {FontId::MonoClock, "JetBrainsMono-Regular.ttf", 26},
     };
 
     for (const FontSpec &spec : specs) {
