@@ -957,11 +957,12 @@ void declare_ui(App &app) {
                 /* Start the discrete group at the real end of the fader row
                  * instead of the reserved fader area, which can leave a large
                  * empty gutter when there are only a few faders. */
-                float fader_group_right = 0.0f;
-                if (fader_end > 0) {
-                    const FxUiControl &last = controls[fader_end - 1];
-                    fader_group_right = last.x + last.w;
-                }
+                /* Use the widest fader row, not the last card: faders can wrap
+                 * onto several rows, and the final row may be short. Starting
+                 * discrete controls after the last card would then overlap the
+                 * longer rows above it. */
+                const float fader_group_right =
+                    fx_fader_group_right(controls, 0, fader_end);
                 if (has_discrete) {
                     const float discrete_x = fader_group_right + kFxGroupGap;
                     fx_layout_discrete_controls(

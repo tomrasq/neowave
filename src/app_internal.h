@@ -517,6 +517,9 @@ void fx_layout_discrete_controls(std::vector<FxUiControl> &controls,
                                  std::size_t begin, std::size_t end, float x0,
                                  float width, float gap);
 
+float fx_fader_group_right(const std::vector<FxUiControl> &controls,
+                           std::size_t begin, std::size_t end);
+
 void draw_fx_chain_marker(Renderer &renderer, const Rect &r);
 
 Rect ruler_scroll_button_rect(const App &app, bool right);

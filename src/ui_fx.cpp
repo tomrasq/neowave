@@ -196,6 +196,15 @@ void fx_layout_fader_cards(std::vector<FxUiControl> &controls,
     }
 }
 
+float fx_fader_group_right(const std::vector<FxUiControl> &controls,
+                           std::size_t begin, std::size_t end) {
+    float right = 0.0f;
+    for (std::size_t i = begin; i < end; ++i) {
+        right = std::max(right, controls[i].x + controls[i].w);
+    }
+    return right;
+}
+
 void fx_layout_discrete_controls(std::vector<FxUiControl> &controls,
                                  std::size_t begin, std::size_t end, float x0,
                                  float width, float gap) {
