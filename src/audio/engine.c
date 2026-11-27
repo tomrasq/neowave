@@ -1421,7 +1421,10 @@ static void render_audition(NwAudioEngine *engine, const NwRtProject *project,
     nw_midi_batch_sort(&events);
 
     const NwRtTrack *track = find_audition_track(engine, project);
-    if (track && track->fx.process && events.count > 0) {
+    /* The FX chain must run on every buffer of the one-shot, not just on
+     * buffers containing MIDI events; otherwise the voice stops after the
+     * first block and the sudden silence is heard as a cut. */
+    if (track && track->fx.process) {
         NwMidiBatch fx_events;
         nw_midi_batch_clear(&fx_events);
         for (uint32_t i = 0; i < events.count; ++i) {
@@ -1438,6 +1441,26 @@ static void render_audition(NwAudioEngine *engine, const NwRtProject *project,
         track->fx.process(track->fx.runtime, engine->audition_l,
                           engine->audition_r, count, fx_events.events,
                           fx_events.count);
+    }
+
+    /* A bare note-off can stop the synth mid-waveform and click. Ramp the
+     * final 20 ms to zero before mixing. The fade can span several render
+     * buffers, so its position is derived from the frames still remaining. */
+    const uint32_t fade_frames =
+        (uint32_t)effective_rate(engine, project) * 20u / 1000u;
+    if (fade_frames > 0) {
+        const int64_t fade_offset = remaining - (int64_t)fade_frames;
+        if (fade_offset < (int64_t)count) {
+            const uint32_t fade_start =
+                fade_offset > 0 ? (uint32_t)fade_offset : 0u;
+            for (uint32_t f = fade_start; f < count; ++f) {
+                const float t = (float)((int64_t)f - fade_offset + 1) /
+                                (float)fade_frames;
+                const float gain = 0.5f * (1.0f + cosf(acosf(-1.0f) * t));
+                engine->audition_l[f] *= gain;
+                engine->audition_r[f] *= gain;
+            }
+        }
     }
 
     if (track) {
