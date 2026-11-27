@@ -290,6 +290,17 @@ int main(int argc, char **argv) {
 
             handle_arrange_gestures(app, window, frame_x, frame_y, mouse_down,
                                     clicked && !click_consumed, released);
+            /* A MIDI editor opened by this gesture arrives after declare_ui();
+             * declare once more with input disabled so its canvas is present
+             * in this frame instead of a blank popup overlay. */
+            if (app.midi && app.midi->is_open() &&
+                app.ui.popup_open("midi.editor") &&
+                app.ui.find("midi.canvas") == nullptr) {
+                app.ui.begin(frame_x, frame_y, false, false, false);
+                declare_ui(app);
+                app.ui.end();
+                ui_dirty_pending = true;
+            }
             if (!app.ui.any_popup_open() && playing &&
                 !app.editor->dragging() && !app.ruler_scrubbing) {
                 autoscroll_to_playhead(app, playhead_time);

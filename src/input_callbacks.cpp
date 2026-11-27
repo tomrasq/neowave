@@ -188,7 +188,8 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
                 return;
             }
         }
-        return;
+        /* Unhandled editor keys fall through to the normal shortcuts, so
+         * Space keeps toggling transport play/stop while the editor is open. */
     }
 
     if (key == GLFW_KEY_ESCAPE) {
