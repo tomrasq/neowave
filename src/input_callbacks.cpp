@@ -192,6 +192,12 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action,
     }
 
     if (key == GLFW_KEY_ESCAPE) {
+        /* Let a focused text field consume Escape to cancel its edit before
+         * the global popup/quit handling runs. */
+        if (action == GLFW_PRESS && app->ui.text_field_focused()) {
+            app->ui.key_event(UiKey::Escape, ui_mods_from_glfw(mods), true);
+            return;
+        }
         if (app->ui.any_popup_open()) {
             app->ui.close_top_popup();
             return;
