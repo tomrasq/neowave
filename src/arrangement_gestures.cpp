@@ -277,7 +277,6 @@ void handle_arrange_gestures(App &app, GLFWwindow *window, float mouse_x,
             seek_to_x(app, mouse_x);
         }
     } else if (clicked && over_arrange) {
-        if (detect_double_click_midi(app, mouse_x, mouse_y)) return;
         const ClipHit hit = hit_test_clip(app, mouse_x, mouse_y, additive);
         if (hit.valid()) {
             editor.select_or_focus_clip(hit.track_id, hit.clip_id, additive);
