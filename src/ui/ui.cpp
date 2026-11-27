@@ -793,6 +793,13 @@ const char *UI::focused_id() const {
     return widgets_[static_cast<std::size_t>(focused_)].id.c_str();
 }
 
+bool UI::text_field_focused() const {
+    if (focused_ < 0 || focused_ >= static_cast<int>(widgets_.size())) return false;
+    const Widget &widget = widgets_[static_cast<std::size_t>(focused_)];
+    return widget.visible && widget.enabled &&
+           widget.kind == WidgetKind::TextField;
+}
+
 const Widget *UI::hovered_widget() const {
     for (const Widget &widget : widgets_) {
         if (widget.hover) return &widget;
@@ -1001,10 +1008,14 @@ void UI::process_events() {
         widgets_[i].hover = static_cast<int>(i) == hover_index;
     }
 
-    if (mouse_clicked_ && hover_index < 0 && !popups_.empty() &&
-        !any_modal_popup()) {
-        close_top_popup();
-        return;
+    if (mouse_clicked_ && hover_index < 0) {
+        /* A click on empty space leaves text editing: without this the tempo
+         * field keeps its cleared buffer and never restores the old value. */
+        focus(nullptr);
+        if (!popups_.empty() && !any_modal_popup()) {
+            close_top_popup();
+            return;
+        }
     }
 
     if (mouse_clicked_ && hover_index >= 0) {

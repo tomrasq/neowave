@@ -276,6 +276,7 @@ public:
 
     void focus(const char *id);
     const char *focused_id() const;
+    bool text_field_focused() const;
     /* Topmost hittable widget under this frame's pointer, or nullptr. */
     const Widget *hovered_widget() const;
     bool dragging(const char *id) const;
