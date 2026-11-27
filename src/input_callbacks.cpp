@@ -260,6 +260,14 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
         app->wheel_accel_x.step(static_cast<float>(xoffset), now);
     const float wheel_y =
         app->wheel_accel_y.step(static_cast<float>(yoffset), now);
+    const bool shift_down =
+        glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+        glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    const int wheel_mods = shift_down ? kUiModShift : 0;
+
+    /* A wheel over a knob adjusts that knob; it must not also scroll the FX
+     * parameter panel underneath it. */
+    if (app->ui.knob_wheel(wheel_y, wheel_mods)) return;
 
     /* All scrollable surfaces use natural wheel direction: wheel-up moves
      * toward earlier content. */
@@ -280,14 +288,11 @@ void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
     }
 
     if (app->midi && app->midi->is_open()) {
-        const bool shift =
-            glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
-            glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
-        app->midi->wheel(wheel_y, shift);
+        app->midi->wheel(wheel_y, shift_down);
         return;
     }
 
-    if (app->ui.wheel(wheel_x, wheel_y)) return;
+    if (app->ui.wheel(wheel_x, wheel_y, wheel_mods)) return;
     if (!app->editor || app->ui.any_popup_open()) return;
 
     const Rect &a = app->layout.arrange;

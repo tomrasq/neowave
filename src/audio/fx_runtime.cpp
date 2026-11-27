@@ -13,6 +13,7 @@
 #include <lv2/worker/worker.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <cstdio>
 #include <cstdlib>
@@ -167,6 +168,70 @@ float control_start_value(const LilvNode *def, const LilvNode *min) {
     return port_number(min, 0.0f);
 }
 
+constexpr char kNwUiPrefix[] = "urn:neowave:ui:";
+
+/* Presentation properties are optional and live outside the LV2 ABI. lilv_port_get()
+ * returns an owned node, so callers must free it after reading. */
+LilvNode *nw_annotation(const LilvPlugin *plugin, const LilvPort *port,
+                        const char *property) {
+    if (!world || !plugin || !port || !property) return nullptr;
+    const std::string uri = std::string(kNwUiPrefix) + property;
+    LilvNode *predicate = lilv_new_uri(world, uri.c_str());
+    if (!predicate) return nullptr;
+    LilvNode *value = lilv_port_get(plugin, port, predicate);
+    lilv_node_free(predicate);
+    return value;
+}
+
+void copy_annotation_text(const LilvNode *node, char *out, std::size_t size) {
+    out[0] = '\0';
+    if (!node || size == 0) return;
+    if (!lilv_node_is_string(node) && !lilv_node_is_uri(node)) return;
+    copy_node_text(node, out, size);
+}
+
+/* Only the documented widget names are accepted; unknown values are ignored so
+ * a bundle from a newer host cannot force this one into an unknown widget. */
+bool annotation_widget(const LilvNode *node, char *out, std::size_t size) {
+    out[0] = '\0';
+    if (!node || !lilv_node_is_uri(node) || size == 0) return false;
+    const char *uri = lilv_node_as_uri(node);
+    const std::size_t prefix_len = sizeof(kNwUiPrefix) - 1;
+    if (!uri || std::strncmp(uri, kNwUiPrefix, prefix_len) != 0) return false;
+    const char *kind = uri + prefix_len;
+    static const char *const known[] = {"knob", "fader", "hslider", "radio",
+                                        "select", "toggle", "button"};
+    bool found = false;
+    for (const char *name : known) {
+        if (std::strcmp(kind, name) == 0) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+    std::snprintf(out, size, "%s", kind);
+    return true;
+}
+
+int annotation_int(const LilvNode *node, int fallback, int min_value,
+                   int max_value) {
+    if (!node) return fallback;
+    int value = fallback;
+    if (lilv_node_is_int(node)) {
+        value = lilv_node_as_int(node);
+    } else if (lilv_node_is_float(node)) {
+        value = static_cast<int>(std::lround(lilv_node_as_float(node)));
+    } else {
+        return fallback;
+    }
+    return std::max(min_value, std::min(max_value, value));
+}
+
+bool annotation_bool(const LilvNode *node, bool fallback) {
+    if (!node || !lilv_node_is_bool(node)) return fallback;
+    return lilv_node_as_bool(node);
+}
+
 void set_error(char *error, uint32_t size, const char *message) {
     if (error && size > 0) std::snprintf(error, size, "%s", message);
 }
@@ -252,6 +317,29 @@ extern "C" uint32_t nw_fx_enumerate_plugins(NwFxPluginInfo **out,
                            sizeof(control.symbol));
             copy_owned_node_text(lilv_port_get_name(plugin, port), control.name,
                                  sizeof(control.name));
+
+            using OwnedNode = std::unique_ptr<LilvNode, void (*)(LilvNode *)>;
+            OwnedNode widget(nw_annotation(plugin, port, "widget"),
+                             lilv_node_free);
+            OwnedNode page(nw_annotation(plugin, port, "page"), lilv_node_free);
+            OwnedNode group(nw_annotation(plugin, port, "group"), lilv_node_free);
+            OwnedNode unit(nw_annotation(plugin, port, "unit"), lilv_node_free);
+            OwnedNode order(nw_annotation(plugin, port, "order"), lilv_node_free);
+            OwnedNode column(nw_annotation(plugin, port, "column"),
+                             lilv_node_free);
+            OwnedNode row(nw_annotation(plugin, port, "row"), lilv_node_free);
+            OwnedNode hidden(nw_annotation(plugin, port, "hidden"),
+                             lilv_node_free);
+            annotation_widget(widget.get(), control.widget,
+                              sizeof(control.widget));
+            copy_annotation_text(page.get(), control.page, sizeof(control.page));
+            copy_annotation_text(group.get(), control.group, sizeof(control.group));
+            copy_annotation_text(unit.get(), control.unit, sizeof(control.unit));
+            control.order = annotation_int(order.get(), 0, -1000000, 1000000);
+            control.column = annotation_int(column.get(), -1, -1, 1000000);
+            control.row = annotation_int(row.get(), -1, -1, 1000000);
+            control.hidden = annotation_bool(hidden.get(), false);
+
             LilvNode *def = nullptr;
             LilvNode *min = nullptr;
             LilvNode *max = nullptr;

@@ -40,6 +40,16 @@ typedef struct NwFxScalePoint {
 typedef struct NwFxControlInfo {
     char symbol[128];
     char name[128];
+    /* Optional Neowave presentation hints from the LV2 bundle. Empty values
+     * mean the host should use its legacy inference. */
+    char widget[64];
+    char page[128];
+    char group[128];
+    char unit[64];
+    int order;
+    int column;
+    int row;
+    bool hidden;
     float min_value;
     float max_value;
     float default_value;

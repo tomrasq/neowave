@@ -83,6 +83,8 @@ public:
     void rectf(const Rect &r, Color c);
     void rectf_rounded(const Rect &r, Color c, int radius = 1);
     void gradient_v(const Rect &r, Color top, Color bottom);
+    void quad(float x0, float y0, float x1, float y1,
+              float x2, float y2, float x3, float y3, Color c);
     void line(float x0, float y0, float x1, float y1, float thickness, Color c);
 
     void text(float x, float y, const char *str, Color c,

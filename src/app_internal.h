@@ -60,9 +60,30 @@ struct FxScalePointDesc {
     std::string label;
 };
 
+/* Host-side widget archetypes. Default keeps the legacy inference used by
+ * unannotated plugins; knobs must be requested explicitly by the bundle. */
+enum class FxWidgetKind {
+    Default,
+    Knob,
+    Fader,
+    HSlider,
+    Radio,
+    Select,
+    Toggle,
+    Button,
+};
+
 struct FxControlDesc {
     std::string symbol;
     std::string name;
+    FxWidgetKind widget = FxWidgetKind::Default;
+    std::string page = "Main";
+    std::string group;
+    std::string unit;
+    int order = 0;
+    int column = -1;
+    int row = -1;
+    bool hidden = false;
     float min_value = 0.0f;
     float max_value = 1.0f;
     float default_value = 0.0f;
@@ -254,6 +275,17 @@ constexpr float kFxFaderBottomMargin = 22.0f;
 constexpr float kFxFaderCardHeight = 164.0f;
 constexpr float kFxFaderGap = 4.0f;
 constexpr float kFxGroupGap = 16.0f;
+constexpr float kFxGroupPadding = 8.0f;
+constexpr float kFxGroupLabelH = 18.0f;
+constexpr float kFxGroupLabelGap = 4.0f;
+constexpr float kFxGroupItemGap = 8.0f;
+constexpr float kFxGroupGapX = 18.0f;
+constexpr float kFxGroupGapY = 18.0f;
+constexpr float kFxKnobCellW = 56.0f;
+constexpr float kFxKnobBodyH = 48.0f;
+constexpr float kFxDiscreteCellW = 84.0f;
+constexpr float kFxLabelLineH = 12.0f;
+constexpr float kFxLabelGapY = 4.0f;
 constexpr float kFxRegionGap = 12.0f;
 constexpr float kFxChainPanelWidth = 340.0f;
 constexpr float kFxChainNamePad = 20.0f;
@@ -261,15 +293,34 @@ constexpr float kFxChainMarkerWidth = kFxChainNamePad * 0.6f;
 
 enum class FxUiControlKind {
     Fader,
+    Knob,
     Toggle,
     Scale,
     Label,
     File,
 };
 
+struct FxUiGroup {
+    std::string label;
+    std::vector<std::size_t> items;
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    float label_x = 0.0f;
+    float label_y = 0.0f;
+    float label_w = 0.0f;
+    float label_h = 0.0f;
+};
+
 struct FxUiControl {
     FxUiControlKind kind = FxUiControlKind::Label;
     const FxControlDesc *control = nullptr;
+    /* The label is part of the control box: it is wrapped inside the fixed cell
+     * width and contributes to pref_h/h instead of overflowing into the gap. */
+    std::string label;
+    std::vector<std::string> label_lines;
+    float body_h = 0.0f;
     float pref_w = 0.0f;
     float pref_h = 0.0f;
     float x = 0.0f;
@@ -503,6 +554,16 @@ std::string fx_ellipsize(const Renderer &renderer, const std::string &text,
 float fx_scale_button_width(const Renderer &renderer,
                             const FxScalePointDesc &point);
 
+/* Drop group words already shown by the group heading, e.g. "Osc 1 Wave"
+ * becomes "Wave" inside "Oscillator 1". */
+std::string fx_display_label(const FxControlDesc &control);
+
+std::vector<std::string> fx_wrap_label(const Renderer &renderer,
+                                       const std::string &text, float max_w);
+
+void fx_prepare_control_label(const Renderer &renderer, FxUiControl &item,
+                              float width);
+
 std::vector<FxUiControl> fx_collect_ui_controls(const Renderer &renderer,
                                                 const FxPluginDesc &desc,
                                                 const FxEntry &fx,
@@ -519,6 +580,9 @@ void fx_layout_discrete_controls(std::vector<FxUiControl> &controls,
 
 float fx_fader_group_right(const std::vector<FxUiControl> &controls,
                            std::size_t begin, std::size_t end);
+
+std::vector<FxUiGroup> fx_layout_grouped_controls(
+    const Renderer &renderer, std::vector<FxUiControl> &controls, float width);
 
 void draw_fx_chain_marker(Renderer &renderer, const Rect &r);
 
