@@ -795,7 +795,10 @@ bool export_mixdown(const ProjectModel &project,
     nw_audio_set_playing(engine, 1);
     nw_audio_render(engine, prime, prime, 0); /* apply transport commands */
 
-    constexpr std::uint32_t kRenderBlock = 512;
+    /* The soundfont LV2 plugin applies MIDI events at the start of each run()
+     * block rather than at their sample offsets. 512-frame export blocks shift
+     * short bass notes audibly; 256 matches the normal live JACK period. */
+    constexpr std::uint32_t kRenderBlock = 256;
     std::vector<float> block_l(kRenderBlock, 0.0f);
     std::vector<float> block_r(kRenderBlock, 0.0f);
     for (std::int64_t done = 0; done < max_frame;) {
