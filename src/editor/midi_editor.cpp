@@ -92,8 +92,6 @@ bool MidiEditor::open(StableId track_id, StableId clip_id) {
     velocity_text_ = "100";
     scroll_x_ = 0.0f;
     scroll_y_ = 0.0f;
-    scroll_target_x_ = 0.0f;
-    scroll_target_y_ = 0.0f;
     cursor_tick_ = 0;
     playhead_tick_ = 0;
     hover_note_id_ = kInvalidStableId;
@@ -230,32 +228,17 @@ void MidiEditor::update_scroll_bounds() {
         static_cast<float>(kMidiMaxPitch - kMidiMinPitch + 1) * kMidiRowHeight;
     scroll_max_x_ = std::max(0.0f, content_w - grid_.w);
     scroll_max_y_ = std::max(0.0f, content_h - grid_.h);
-    scroll_target_x_ = clamp_float(scroll_target_x_, 0.0f, scroll_max_x_);
-    scroll_target_y_ = clamp_float(scroll_target_y_, 0.0f, scroll_max_y_);
     scroll_x_ = clamp_float(scroll_x_, 0.0f, scroll_max_x_);
     scroll_y_ = clamp_float(scroll_y_, 0.0f, scroll_max_y_);
 }
 
-void MidiEditor::ease_scroll() {
-    if (!open_) return;
-    update_scroll_bounds();
-    auto ease = [](float value, float target) {
-        const float next = value + 0.25f * (target - value);
-        return std::fabs(next - target) < 0.05f ? target : next;
-    };
-    scroll_x_ = clamp_float(ease(scroll_x_, scroll_target_x_), 0.0f,
-                            scroll_max_x_);
-    scroll_y_ = clamp_float(ease(scroll_y_, scroll_target_y_), 0.0f,
-                            scroll_max_y_);
-}
-
 void MidiEditor::wheel(double yoffset, bool shift) {
     if (!open_) return;
+    /* yoffset is already accelerated by the input callback; apply it now. */
     if (shift) {
-        scroll_target_x_ -= static_cast<float>(yoffset) * 40.0f;
+        scroll_x_ -= static_cast<float>(yoffset);
     } else {
-        scroll_target_y_ -= static_cast<float>(yoffset) *
-                            kMidiRowHeight * 2.0f;
+        scroll_y_ -= static_cast<float>(yoffset);
     }
     update_scroll_bounds();
 }

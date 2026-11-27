@@ -46,6 +46,31 @@ FxPluginGrid fx_plugin_grid(const App &app) {
     return grid;
 }
 
+Rect fx_params_rect(const App &app) {
+    const Rect rack = fx_rack_rect(app);
+    const Rect body = rect(rack.x + 6.0f, rack.y + 6.0f,
+                           rack.w - 12.0f, rack.h - 12.0f);
+    const Rect plugins = fx_plugins_rect(app);
+    const float section_label_y = body.y + 42.0f;
+    const float top_y = section_label_y + 26.0f;
+    const float panel_h = std::max(
+        60.0f, plugins.y - top_y - 19.5f - kFxRegionGap);
+    return rect(body.x + 4.0f + kFxChainPanelWidth + kFxRegionGap, top_y,
+                std::max(120.0f, body.w - 8.0f - kFxChainPanelWidth -
+                                      kFxRegionGap),
+                panel_h);
+}
+
+void fx_scroll_params(App &app, double wheel_pixels) {
+    if (wheel_pixels == 0.0) return;
+    /* The callback has already accelerated the raw device delta. Wheel-up
+     * (positive) moves toward earlier content; apply it on this event. */
+    const float delta = -static_cast<float>(wheel_pixels);
+    app.fx.param_scroll_px = std::max(
+        0.0f, std::min(app.fx.param_scroll_px + delta,
+                       app.fx.param_scroll_max_px));
+}
+
 std::string fx_format_g(float value) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(value));
@@ -75,17 +100,6 @@ std::string fx_ellipsize(const Renderer &renderer, const std::string &text,
     }
     if (low == 0) return kEllipsis;
     return text.substr(0, low) + kEllipsis;
-}
-
-/* Legacy panels clip their children to the panel body. The retained UI has no
- * per-widget scissor, so clip the declared rects at the panel bounds instead. */
-Rect fx_clip_to_panel(Rect r, const Rect &panel) {
-    const float left = std::max(r.x, panel.x);
-    const float top = std::max(r.y, panel.y);
-    const float right = std::min(r.x + r.w, panel.x + panel.w);
-    const float bottom = std::min(r.y + r.h, panel.y + panel.h);
-    if (right <= left || bottom <= top) return rect(0.0f, 0.0f, 0.0f, 0.0f);
-    return rect(left, top, right - left, bottom - top);
 }
 
 float fx_scale_button_width(const Renderer &renderer,

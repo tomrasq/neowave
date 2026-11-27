@@ -115,8 +115,6 @@ void declare_ui(App &app) {
                           app.fx.track = track_id;
                           app.fx.param_scroll_px = 0.0f;
                           app.fx.plugin_scroll_px = 0.0f;
-                          app.fx.param_scroll_target_px = 0.0f;
-                          app.fx.plugin_scroll_target_px = 0.0f;
                           app.ui.close_all_popups();
                           app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
                       });
@@ -314,8 +312,6 @@ void declare_ui(App &app) {
                       app.fx.track = kInvalidStableId;
                       app.fx.param_scroll_px = 0.0f;
                       app.fx.plugin_scroll_px = 0.0f;
-                      app.fx.param_scroll_target_px = 0.0f;
-                      app.fx.plugin_scroll_target_px = 0.0f;
                       app.ui.close_all_popups();
                       app.ui.open_popup("fx.rack", fx_rack_rect(app), true, PopupSurface::Panel);
                   });
@@ -788,18 +784,15 @@ void declare_ui(App &app) {
             /* Header, 12px gap, 18px section labels, then an 8px bottom margin
              * below the labels before the panels start. Regions are kept apart
              * by a 12px gutter so their faint fills read as separate panels. */
-            constexpr float kRegionGap = 12.0f;
             const float section_label_y = body.y + 42.0f;
             const float top_y = section_label_y + 26.0f;
             /* The plugin section label sits 19.5px above its panel; leave a
              * full gap between that label and the bottom of the upper panels. */
             const float panel_h = std::max(
-                60.0f, plugins_y - top_y - 19.5f - kRegionGap);
-            const float chain_w = 340.0f;
-            const Rect chain_rect = rect(body.x + 4.0f, top_y, chain_w, panel_h);
-            const Rect params_rect = rect(
-                chain_rect.x + chain_w + kRegionGap, top_y,
-                std::max(120.0f, body.w - 8.0f - chain_w - kRegionGap), panel_h);
+                60.0f, plugins_y - top_y - 19.5f - kFxRegionGap);
+            const Rect chain_rect = rect(body.x + 4.0f, top_y,
+                                         kFxChainPanelWidth, panel_h);
+            const Rect params_rect = fx_params_rect(app);
             const Rect plugins_rect = rect(body.x + 4.0f, plugins_y,
                                            body.w - 8.0f, plugins_h);
 
@@ -987,17 +980,18 @@ void declare_ui(App &app) {
                 const float param_scroll_content_h = param_content_h + 71.0f;
                 const float param_scroll_max =
                     std::max(0.0f, param_scroll_content_h - params_rect.h);
+                app.fx.param_scroll_max_px = param_scroll_max;
                 app.fx.param_scroll_px = std::max(
                     0.0f, std::min(app.fx.param_scroll_px, param_scroll_max));
-                app.fx.param_scroll_target_px = std::max(
-                    0.0f, std::min(app.fx.param_scroll_target_px,
-                                   param_scroll_max));
 
                 /* Keep an 8px gutter between the region fill and its controls;
-                 * the scroll offset then shifts them inside the panel. */
+                 * the scroll offset then shifts them inside the panel. Widgets
+                 * keep their full geometry; only painting is clipped, so a
+                 * fader's value/label stay attached while scrolling. */
                 const float origin_x = params_rect.x + 8.0f;
                 const float origin_y = params_rect.y + 8.0f -
                                        app.fx.param_scroll_px;
+                ui.set_widget_clip(params_rect);
                 const std::string id_prefix =
                     "fx.param." +
                     std::to_string(app.fx.master ? 0 : app.fx.track) + "." +
@@ -1023,10 +1017,8 @@ void declare_ui(App &app) {
                             origin_y + item.y + kFxFaderTopMargin;
                         const float track_h =
                             item.h - kFxFaderTopMargin - kFxFaderBottomMargin;
-                        const Rect track = fx_clip_to_panel(
-                            rect(track_x, track_y, kFxFaderWidth, track_h),
-                            params_rect);
-                        if (track.w <= 0.0f || track.h <= 0.0f) break;
+                        const Rect track =
+                            rect(track_x, track_y, kFxFaderWidth, track_h);
                         const int precision = control->logarithmic ? 0 : -3;
                         const std::string caption = fx_ellipsize(
                             app.renderer, control->name,
@@ -1045,11 +1037,9 @@ void declare_ui(App &app) {
                     case FxUiControlKind::Toggle: {
                         const float current =
                             port_value_for(*control, control->default_value);
-                        const Rect box = fx_clip_to_panel(
+                        const Rect box =
                             rect(origin_x + item.x, origin_y + item.y,
-                                 item.w, 24.0f),
-                            params_rect);
-                        if (box.w <= 0.0f || box.h <= 0.0f) break;
+                                 item.w, 24.0f);
                         ui.toggle(
                             id.c_str(), control->name.c_str(),
                             box,
@@ -1063,16 +1053,13 @@ void declare_ui(App &app) {
                     case FxUiControlKind::Scale: {
                         const float current =
                             port_value_for(*control, control->default_value);
-                        const Rect caption = fx_clip_to_panel(
+                        const Rect caption =
                             rect(origin_x + item.x, origin_y + item.y,
-                                 item.w, 18.0f),
-                            params_rect);
-                        if (caption.w > 0.0f && caption.h > 0.0f) {
-                            add_dim_label(
-                                (id + ".value").c_str(),
-                                (control->name + ": " + fx_format_g(current)).c_str(),
-                                caption, FontId::Small);
-                        }
+                                 item.w, 18.0f);
+                        add_dim_label(
+                            (id + ".value").c_str(),
+                            (control->name + ": " + fx_format_g(current)).c_str(),
+                            caption, FontId::Small);
                         float width = 0.0f;
                         for (const FxScalePointDesc &point : control->scale_points) {
                             width = std::max(width,
@@ -1082,35 +1069,29 @@ void declare_ui(App &app) {
                                          std::min(width, item.w - 4.0f));
                         float y = origin_y + item.y + 20.0f;
                         for (const FxScalePointDesc &point : control->scale_points) {
-                            const Rect box = fx_clip_to_panel(
+                            const Rect box =
                                 rect(origin_x + item.x, y, width,
-                                     scale_button_h),
-                                params_rect);
-                            if (box.w > 0.0f && box.h > 0.0f) {
-                                const float value = point.value;
-                                const bool active =
-                                    std::fabs(current - value) < 1e-4f;
-                                ui.toggle(
-                                    (id + "." + fx_format_g(value)).c_str(),
-                                    point.label.c_str(),
-                                    box,
-                                    active, kThemeAccent,
-                                    [&app, fx, control, value](Widget &) {
-                                        set_fx_port(app, fx, *control, value);
-                                    });
-                            }
+                                     scale_button_h);
+                            const float value = point.value;
+                            const bool active =
+                                std::fabs(current - value) < 1e-4f;
+                            ui.toggle(
+                                (id + "." + fx_format_g(value)).c_str(),
+                                point.label.c_str(),
+                                box,
+                                active, kThemeAccent,
+                                [&app, fx, control, value](Widget &) {
+                                    set_fx_port(app, fx, *control, value);
+                                });
                             y += scale_button_h + kFxButtonGap;
                         }
                         break;
                     }
                     case FxUiControlKind::Label: {
-                        const Rect box = fx_clip_to_panel(
+                        const Rect box =
                             rect(origin_x + item.x, origin_y + item.y,
-                                 item.w, 20.0f),
-                            params_rect);
-                        if (box.w > 0.0f && box.h > 0.0f) {
-                            add_dim_label(id.c_str(), control->name.c_str(), box);
-                        }
+                                 item.w, 20.0f);
+                        add_dim_label(id.c_str(), control->name.c_str(), box);
                         break;
                     }
                     case FxUiControlKind::File: {
@@ -1118,10 +1099,8 @@ void declare_ui(App &app) {
                          * faders (track top minus the 17px readout offset). */
                         const float file_y = origin_y + item.y +
                                              kFxFaderTopMargin - 17.0f;
-                        const Rect box = fx_clip_to_panel(
-                            rect(origin_x + item.x, file_y, item.w, 28.0f),
-                            params_rect);
-                        if (box.w <= 0.0f || box.h <= 0.0f) break;
+                        const Rect box =
+                            rect(origin_x + item.x, file_y, item.w, 28.0f);
                         /* Truncate the IR file name with 8px side padding so
                          * long paths fit inside the button. */
                         const float text_pad = 16.0f; /* 8px on each side */
@@ -1143,6 +1122,7 @@ void declare_ui(App &app) {
                     }
                     }
                 }
+                ui.set_widget_clip(Rect{});
 
                 if (param_scroll_max > 0.0f) {
                     ui.scrollbar(
@@ -1152,7 +1132,6 @@ void declare_ui(App &app) {
                         app.fx.param_scroll_px, 0.0f, param_scroll_max, true,
                         [&app](Widget &widget) {
                             app.fx.param_scroll_px = widget.value;
-                            app.fx.param_scroll_target_px = widget.value;
                         },
                         param_scroll_content_h > 0.0f
                             ? params_rect.h / param_scroll_content_h : 1.0f);
@@ -1170,9 +1149,6 @@ void declare_ui(App &app) {
             app.fx.plugin_scroll_px = std::max(
                 0.0f, std::min(app.fx.plugin_scroll_px,
                                static_cast<float>(plugin_grid.scroll_max_px)));
-            app.fx.plugin_scroll_target_px = std::max(
-                0.0f, std::min(app.fx.plugin_scroll_target_px,
-                               static_cast<float>(plugin_grid.scroll_max_px)));
 
             if (app.plugins.empty()) {
                 ui.button("fx.plugins.empty", "No LV2 plugins found.",
@@ -1184,6 +1160,7 @@ void declare_ui(App &app) {
                     widget->text_color = kThemeTextDim;
                 }
             } else {
+                ui.set_widget_clip(plugins_rect);
                 for (int row = 0; row < plugin_grid.rows; ++row) {
                     for (int col = 0; col < plugin_grid.cols; ++col) {
                         const int index = col * plugin_grid.rows + row;
@@ -1196,7 +1173,7 @@ void declare_ui(App &app) {
                         const std::string &label = plugin.name;
                         const std::string id = "fx.plugin." +
                                                std::to_string(index);
-                        const Rect box = fx_clip_to_panel(
+                        const Rect box =
                             rect(plugins_inner.x +
                                      static_cast<float>(col) * static_cast<float>(kFxPluginItemWidth + kFxPluginItemGap),
                                  plugins_inner.y -
@@ -1204,9 +1181,7 @@ void declare_ui(App &app) {
                                      static_cast<float>(row) *
                                           static_cast<float>(kFxPluginItemPitch),
                                  static_cast<float>(kFxPluginItemWidth),
-                                  static_cast<float>(kFxPluginItemHeight)),
-                            plugins_rect);
-                        if (box.w <= 0.0f || box.h <= 0.0f) continue;
+                                  static_cast<float>(kFxPluginItemHeight));
                         ui.button(
                             id.c_str(), label.c_str(), box,
                             [&app, index](Widget &) {
@@ -1219,6 +1194,7 @@ void declare_ui(App &app) {
                         }
                     }
                 }
+                ui.set_widget_clip(Rect{});
 
                 if (plugin_grid.scroll_max_px > 0) {
                     ui.scrollbar(
@@ -1229,7 +1205,6 @@ void declare_ui(App &app) {
                         static_cast<float>(plugin_grid.scroll_max_px), true,
                         [&app](Widget &widget) {
                             app.fx.plugin_scroll_px = widget.value;
-                            app.fx.plugin_scroll_target_px = widget.value;
                         },
                         plugin_grid.visible_ratio);
                 }

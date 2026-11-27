@@ -8,7 +8,7 @@
 #include "model/project.h"
 #include "render/renderer.h"
 #include "ui/layout.h"
-#include "ui/smooth_scroll.h"
+#include "ui/scroll_value.h"
 
 namespace nw {
 
@@ -82,17 +82,15 @@ public:
 
     float scroll_beats() const { return hscroll_.value; }
     void set_scroll_beats(float value);
-    /* Wheel input queues a target so the visible scroll eases into place. */
-    void add_scroll_beats_smooth(float delta);
+    /* Wheel input moves the visible scroll immediately, in linear units. */
+    void add_scroll_beats(float delta);
     float visible_beats(int view_width) const;
     float max_scroll_beats(int view_width) const;
     float vertical_scroll() const { return vscroll_.value; }
     void set_vertical_scroll(float value, float view_height);
-    void add_vertical_scroll_smooth(float delta, float view_height);
+    void add_vertical_scroll(float delta, float view_height);
     float max_vertical_scroll(float view_height) const;
     void clamp_scroll(int view_width, float view_height);
-    /* Returns true while either axis is still easing toward its target. */
-    bool update_smooth_scroll(int view_width, float view_height);
 
     bool grid_visible() const { return grid_visible_; }
     void set_grid_visible(bool value) { grid_visible_ = value; }
@@ -128,8 +126,8 @@ private:
     float content_beats_ = 8.0f;
     /* Legacy defaults: 200 px/s at 0.3 zoom and 110 BPM. */
     float pixels_per_beat_ = 32.727272f;
-    SmoothScroll hscroll_;
-    SmoothScroll vscroll_;
+    ScrollValue hscroll_;
+    ScrollValue vscroll_;
     bool loop_enabled_ = false;
     float loop_start_beat_ = 0.0f;
     float loop_end_beat_ = 0.0f;

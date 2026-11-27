@@ -40,6 +40,7 @@
 #include "ui/overlay.h"
 #include "ui/theme.h"
 #include "ui/ui.h"
+#include "ui/wheel_acceleration.h"
 
 namespace nw {
 namespace app {
@@ -119,12 +120,11 @@ struct FxUiState {
     bool open = false;
     bool master = false;
     StableId track = kInvalidStableId;
-    /* FX panels scroll their contents in pixels, not widget rows. */
+    /* FX panels scroll immediately in pixels, not widget rows. */
     float param_scroll_px = 0.0f;
     float plugin_scroll_px = 0.0f;
-    /* Wheel targets; the visible offsets above ease toward these values. */
-    float param_scroll_target_px = 0.0f;
-    float plugin_scroll_target_px = 0.0f;
+    /* Parameter content height, refreshed with the FX layout each frame. */
+    float param_scroll_max_px = 0.0f;
 };
 
 struct RecordingClipRef {
@@ -163,6 +163,9 @@ struct App {
     Layout layout{};
     OverlayState overlay;
     UI ui;
+    /* Raw wheel deltas are accelerated before reaching any scroll surface. */
+    WheelAcceleration wheel_accel_x;
+    WheelAcceleration wheel_accel_y;
 
     int fb_width = 0;
     int fb_height = 0;
@@ -251,6 +254,8 @@ constexpr float kFxFaderBottomMargin = 22.0f;
 constexpr float kFxFaderCardHeight = 164.0f;
 constexpr float kFxFaderGap = 4.0f;
 constexpr float kFxGroupGap = 16.0f;
+constexpr float kFxRegionGap = 12.0f;
+constexpr float kFxChainPanelWidth = 340.0f;
 constexpr float kFxChainNamePad = 20.0f;
 constexpr float kFxChainMarkerWidth = kFxChainNamePad * 0.6f;
 
@@ -279,8 +284,6 @@ constexpr float kMaxVolumeDb = 6.0f;
 
 /* Application-layer declarations shared by the split translation units. */
 bool has_suffix(const std::string &value, const std::string &suffix);
-
-float ease_scroll_value(float value, float target);
 
 ProjectModel make_empty_project();
 
@@ -486,14 +489,16 @@ Rect fx_rack_rect(const App &app);
 
 Rect fx_plugins_rect(const App &app);
 
+Rect fx_params_rect(const App &app);
+
+void fx_scroll_params(App &app, double yoffset);
+
 FxPluginGrid fx_plugin_grid(const App &app);
 
 std::string fx_format_g(float value);
 
 std::string fx_ellipsize(const Renderer &renderer, const std::string &text,
                          float max_w);
-
-Rect fx_clip_to_panel(Rect r, const Rect &panel);
 
 float fx_scale_button_width(const Renderer &renderer,
                             const FxScalePointDesc &point);

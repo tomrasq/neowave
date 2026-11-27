@@ -92,7 +92,6 @@ public:
     const Rect &grid_rect() const { return grid_; }
     const Rect &ruler_rect() const { return ruler_; }
 
-    void ease_scroll();
     void wheel(double yoffset, bool shift);
     void update_scroll_bounds();
 
@@ -191,8 +190,6 @@ private:
     float px_per_beat_ = kMidiPxPerBeat;
     float scroll_x_ = 0.0f;
     float scroll_y_ = 0.0f;
-    float scroll_target_x_ = 0.0f;
-    float scroll_target_y_ = 0.0f;
     float scroll_max_x_ = 0.0f;
     float scroll_max_y_ = 0.0f;
 

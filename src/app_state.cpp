@@ -8,14 +8,6 @@ bool has_suffix(const std::string &value, const std::string &suffix) {
            value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-/* Same fixed-rate easing as the legacy smooth scrollers: wheel input moves a
- * target and the visible offset closes 25% of the gap each frame. */
-float ease_scroll_value(float value, float target) {
-    const float delta = target - value;
-    if (std::fabs(delta) < 0.05f) return target;
-    return value + delta * 0.25f;
-}
-
 ProjectModel make_empty_project() {
     return ProjectModel{};
 }

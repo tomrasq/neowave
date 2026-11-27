@@ -16,9 +16,9 @@ compatibility and renders it through a lock-free audio snapshot bridge.
   parameter controls, audio-file/path controls and MIDI-capable instruments.
 - Piano-roll MIDI editor with select/pencil tools, snapping, note gestures,
   velocity editing, local undo/clipboard, clip preview and offline bounce.
-- Tempo-synced beat grid, smooth scroll/zoom, metronome, stereo meters and
-  stereo pan/volume per track. Mono master FX use a dual-mono instance pair so
-  track panning survives them.
+- Tempo-synced beat grid, accelerated linear scroll, zoom, metronome, stereo
+  meters and stereo pan/volume per track. Mono master FX use a dual-mono
+  instance pair so track panning survives them.
 - Right-hand file browser with an editable path bar and persistent bookmarks;
   double-click a WAV file to insert it as a clip on the selected track.
 - Project save/load (`<name>.nw/` folder: `project.json` plus one WAV per clip),

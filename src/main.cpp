@@ -96,8 +96,6 @@ int main(int argc, char **argv) {
     double last_playhead_time = 0.0;
     float last_meter_l = 0.0f;
     float last_meter_r = 0.0f;
-    float last_param_scroll_px = app.fx.param_scroll_px;
-    float last_plugin_scroll_px = app.fx.plugin_scroll_px;
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
         app.ui_click_consumed = false;
@@ -170,15 +168,10 @@ int main(int argc, char **argv) {
             glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
         const bool mouse_changed = mouse_x != last_mouse_x ||
             mouse_y != last_mouse_y || mouse_down != last_mouse_down;
-        const bool fx_easing =
-            std::fabs(app.fx.param_scroll_px -
-                      app.fx.param_scroll_target_px) > 0.01f ||
-            std::fabs(app.fx.plugin_scroll_px -
-                      app.fx.plugin_scroll_target_px) > 0.01f;
         const bool process_ui = !have_present_state || app.ui_events_pending ||
             app.static_dirty || mouse_changed || playing != last_playing ||
             app.recording != last_recording || app.loop_wrap_pending ||
-            (app.midi && app.midi->preview_on()) || fx_easing;
+            (app.midi && app.midi->preview_on());
 
         if (process_ui) {
             /* Key/char callbacks mutate the focused text field before the next
@@ -189,7 +182,6 @@ int main(int argc, char **argv) {
 
             if (app.midi && app.midi->is_open()) {
                 app.midi->layout(app.fb_width, app.fb_height);
-                app.midi->ease_scroll();
             }
 
             const bool clicked = mouse_down && !app.prev_mouse_down;
@@ -216,16 +208,6 @@ int main(int argc, char **argv) {
                     handle_midi_input_result(app, input);
                 }
             }
-
-            /* Ease queued wheel targets before layout/hit testing so the visible
-             * scroll position matches what the user sees. */
-            const bool arrangement_easing = app.arrangement.update_smooth_scroll(
-                static_cast<int>(app.layout.arrange.w), app.layout.arrange.h);
-            app.fx.param_scroll_px = ease_scroll_value(
-                app.fx.param_scroll_px, app.fx.param_scroll_target_px);
-            app.fx.plugin_scroll_px = ease_scroll_value(
-                app.fx.plugin_scroll_px, app.fx.plugin_scroll_target_px);
-            if (arrangement_easing) app.static_dirty = true;
 
             /* declare_ui() reads track rows/count from app.arrangement, which is
              * synced from the project by rebuild_static_layer(). Do that first
@@ -328,9 +310,7 @@ int main(int argc, char **argv) {
             overlay_holding || app.overlay.selecting ||
             std::fabs(playhead_time - last_playhead_time) > 1e-6 ||
             std::fabs(meter_l - last_meter_l) > 0.001f ||
-            std::fabs(meter_r - last_meter_r) > 0.001f ||
-            std::fabs(app.fx.param_scroll_px - last_param_scroll_px) > 0.01f ||
-            std::fabs(app.fx.plugin_scroll_px - last_plugin_scroll_px) > 0.01f;
+            std::fabs(meter_r - last_meter_r) > 0.001f;
 
         /* Render immediately when the UI changed this frame, even if the 60fps
          * presentation cap hasn't elapsed. Otherwise a click that toggles UI
@@ -390,8 +370,6 @@ int main(int argc, char **argv) {
         last_playhead_time = playhead_time;
         last_meter_l = meter_l;
         last_meter_r = meter_r;
-        last_param_scroll_px = app.fx.param_scroll_px;
-        last_plugin_scroll_px = app.fx.plugin_scroll_px;
         ui_dirty_pending = false;
         app.prev_mouse_down = mouse_down;
     }

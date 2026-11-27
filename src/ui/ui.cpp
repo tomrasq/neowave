@@ -181,12 +181,6 @@ void UI::begin(const UiInput &input) {
         widget.changed = false;
         widget.seen = false;
         widget.hover = false;
-        if (widget.kind == WidgetKind::List) {
-            const float target = static_cast<float>(widget.list_scroll);
-            const float delta = target - widget.list_scroll_visual;
-            if (std::fabs(delta) < 0.05f) widget.list_scroll_visual = target;
-            else widget.list_scroll_visual += delta * 0.25f;
-        }
     }
 }
 
@@ -251,9 +245,6 @@ Widget &UI::add_or_update(const Widget &spec, bool reset_value) {
     if (index < 0) {
         widgets_.push_back(spec);
         widget = &widgets_.back();
-        if (widget->kind == WidgetKind::List) {
-            widget->list_scroll_visual = static_cast<float>(widget->list_scroll);
-        }
     } else {
         widget = &widgets_[static_cast<std::size_t>(index)];
         widget->label = spec.label;
@@ -472,11 +463,13 @@ Widget &UI::list(const char *id, const std::vector<std::string> &items,
 int UI::list_row_at(const char *id, float x, float y) const {
     const Widget *widget = find(id);
     if (!widget || widget->kind != WidgetKind::List ||
-        !widget_hittable(*widget) || !contains(widget->rect, x, y)) {
+        !widget_hittable(*widget) || !contains(widget->rect, x, y) ||
+        (widget->clip_rect.w > 0.0f && widget->clip_rect.h > 0.0f &&
+         !contains(widget->clip_rect, x, y))) {
         return -1;
     }
-    const int row = widget->list_scroll +
-                    static_cast<int>((y - widget->rect.y) / kListRowHeight);
+    const int row = static_cast<int>(std::floor(
+        (y - widget->rect.y + widget->list_scroll_px) / kListRowHeight));
     if (row < 0 || row >= static_cast<int>(widget->items.size())) return -1;
     return row;
 }
@@ -485,15 +478,17 @@ int UI::list_trailing_at(const char *id, float x, float y) const {
     const Widget *widget = find(id);
     if (!widget || widget->kind != WidgetKind::List ||
         widget->item_trailing_icons.size() != widget->items.size() ||
-        !widget_hittable(*widget) || !contains(widget->rect, x, y)) {
+        !widget_hittable(*widget) || !contains(widget->rect, x, y) ||
+        (widget->clip_rect.w > 0.0f && widget->clip_rect.h > 0.0f &&
+         !contains(widget->clip_rect, x, y))) {
         return -1;
     }
-    const int row = widget->list_scroll +
-                    static_cast<int>((y - widget->rect.y) / kListRowHeight);
+    const int row = static_cast<int>(std::floor(
+        (y - widget->rect.y + widget->list_scroll_px) / kListRowHeight));
     if (row < 0 || row >= static_cast<int>(widget->items.size())) return -1;
     const float row_y = widget->rect.y +
-                        static_cast<float>(row - widget->list_scroll) *
-                            kListRowHeight;
+                        static_cast<float>(row) * kListRowHeight -
+                        widget->list_scroll_px;
     if (widget->item_trailing_icons[static_cast<std::size_t>(row)] ==
             ListTrailingIcon::None ||
         !contains(list_trailing_rect(widget->rect, row_y), x, y)) {
@@ -587,14 +582,14 @@ void UI::set_text(const char *id, const std::string &text) {
     widget->cursor = std::min(widget->cursor, text.size());
 }
 
-void UI::set_list_scroll(const char *id, int scroll) {
+void UI::set_list_scroll(const char *id, float scroll_px) {
     Widget *widget = find(id);
-    if (widget) widget->list_scroll = std::max(0, scroll);
+    if (widget) widget->list_scroll_px = std::max(0.0f, scroll_px);
 }
 
-int UI::list_scroll(const char *id) const {
+float UI::list_scroll(const char *id) const {
     const Widget *widget = find(id);
-    return widget ? widget->list_scroll : 0;
+    return widget ? widget->list_scroll_px : 0.0f;
 }
 
 void UI::set_radio_selected(const char *group, int selected) {
@@ -765,19 +760,21 @@ bool UI::wheel(float xoffset, float yoffset) {
     for (std::size_t i = widgets_.size(); i-- > 0;) {
         Widget &widget = widgets_[i];
         if (widget.kind != WidgetKind::List || !widget_hittable(widget) ||
-            !contains(widget.rect, mouse_x_, mouse_y_)) {
+            !contains(widget.rect, mouse_x_, mouse_y_) ||
+            (widget.clip_rect.w > 0.0f && widget.clip_rect.h > 0.0f &&
+             !contains(widget.clip_rect, mouse_x_, mouse_y_))) {
             continue;
         }
-        const int visible_rows =
-            std::max(1, static_cast<int>(widget.rect.h / kListRowHeight));
-        const int max_scroll =
-            std::max(0, static_cast<int>(widget.items.size()) - visible_rows);
-        /* Natural scrolling: wheel-up (positive offset) moves toward earlier
-         * rows, matching the arrangement and MIDI editor. */
-        const int delta = yoffset > 0.0f ? -1 : 1;
-        const int next = std::max(0, std::min(max_scroll, widget.list_scroll + delta));
-        if (next == widget.list_scroll) return true;
-        widget.list_scroll = next;
+        const float content_h =
+            static_cast<float>(widget.items.size()) * kListRowHeight;
+        const float max_scroll = std::max(0.0f, content_h - widget.rect.h);
+        /* Input callbacks pass accelerated pixels. Wheel-up (positive) moves
+         * toward earlier content, without row snapping or visual easing. */
+        const float delta = -static_cast<float>(yoffset);
+        const float next = std::max(
+            0.0f, std::min(widget.list_scroll_px + delta, max_scroll));
+        if (next == widget.list_scroll_px) return true;
+        widget.list_scroll_px = next;
         return true;
     }
     return false;
@@ -887,6 +884,8 @@ int UI::hit_test(float x, float y) const {
         if (widget.kind == WidgetKind::Custom) continue;
         if (!widget_hittable(widget)) continue;
         if (!contains(widget.rect, x, y)) continue;
+        if (widget.clip_rect.w > 0.0f && widget.clip_rect.h > 0.0f &&
+            !contains(widget.clip_rect, x, y)) continue;
         if (best < 0) {
             best = static_cast<int>(i);
             continue;
@@ -1041,12 +1040,9 @@ void UI::process_events() {
              * selected_item and the clicked row is never reported. */
             captured_ = hover_index;
             const int rows = static_cast<int>(widget.items.size());
-            const int visible =
-                static_cast<int>(widget.rect.h / kListRowHeight);
-            const int local_row = static_cast<int>(
-                std::floor((mouse_y_ - widget.rect.y) / kListRowHeight));
-            const int row = local_row >= 0 && local_row < visible
-                ? widget.list_scroll + local_row : -1;
+            const int row = static_cast<int>(std::floor(
+                (mouse_y_ - widget.rect.y + widget.list_scroll_px) /
+                kListRowHeight));
             pressed_row_ = row >= 0 && row < rows ? row : -1;
             break;
         }
@@ -1304,9 +1300,9 @@ void UI::draw_widget(Renderer &renderer, const Widget &widget) const {
     case WidgetKind::List: {
         renderer.rectf(r, kThemeDropdownBg);
         const float row_h = kListRowHeight;
-        const float visual_scroll = std::max(0.0f, widget.list_scroll_visual);
-        const int first_row = static_cast<int>(std::floor(visual_scroll));
-        const float row_offset = visual_scroll - static_cast<float>(first_row);
+        const float scroll_px = std::max(0.0f, widget.list_scroll_px);
+        const int first_row = static_cast<int>(std::floor(scroll_px / row_h));
+        const float row_offset = scroll_px - static_cast<float>(first_row) * row_h;
         renderer.scissor(r);
         for (std::size_t i = static_cast<std::size_t>(std::max(0, first_row));
              i < widget.items.size(); ++i) {
@@ -1472,11 +1468,30 @@ void UI::draw(Renderer &renderer) const {
         }
     }
 
+    /* Popup children can be clipped too (scrolling parameter panels). Apply the
+     * same scissor as the lower layers so full-size widget geometry is preserved
+     * while out-of-view controls stop painting. */
+    Rect popup_clip{};
+    bool popup_clipped = false;
     for (std::size_t index : draw_order_) {
         const Widget &widget = widgets_[index];
         if (!widget.visible || widget.layer != UiLayer::Popup) continue;
+        if (popup_clipped && !same_rect(widget.clip_rect, popup_clip)) {
+            renderer.clear_scissor();
+            popup_clipped = false;
+        }
+        if (!popup_clipped && widget.clip_rect.w > 0.0f &&
+            widget.clip_rect.h > 0.0f) {
+            renderer.scissor(widget.clip_rect);
+            popup_clip = widget.clip_rect;
+            popup_clipped = true;
+        }
         draw_widget(renderer, widget);
+        if (popup_clipped && widget.kind == WidgetKind::List) {
+            renderer.scissor(popup_clip);
+        }
     }
+    if (popup_clipped) renderer.clear_scissor();
 
     /* Value tips paint last so adjacent sliders cannot obscure them. Modal
      * popups keep their backdrop free of floating readouts. */
