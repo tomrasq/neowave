@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
     glfwSetKeyCallback(window, key_callback);
     glfwSetCharCallback(window, char_callback);
     glfwSetMouseButtonCallback(window, mouse_button_callback);
+    glfwSetWindowRefreshCallback(window, window_refresh_callback);
     glfwSetScrollCallback(window, scroll_callback);
 
     app.renderer.init_fonts();
