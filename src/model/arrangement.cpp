@@ -510,9 +510,16 @@ void Arrangement::sync_from_project(const ProjectModel &project,
         }
     }
 
-    loop_enabled_ = project.loop.enabled && project.loop.valid();
+    const bool loop_saved = project.loop.valid();
+    loop_enabled_ = project.loop.enabled && loop_saved;
     loop_start_beat_ = static_cast<float>(beat_from_time(project.loop.left));
     loop_end_beat_ = static_cast<float>(beat_from_time(project.loop.right));
+    /* Loop markers are editable content even when the loop is currently
+     * disabled. Include the saved right edge so its handle can be scrolled
+     * into view without the scroll range changing when the loop is toggled. */
+    if (loop_saved) {
+        max_end_beat = std::max(max_end_beat, loop_end_beat_);
+    }
 
     content_beats_ = std::max(8.0f, std::ceil(max_end_beat + 8.0f));
     total_beats_ = std::max(64.0f, content_beats_);
