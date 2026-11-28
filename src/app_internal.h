@@ -502,6 +502,8 @@ bool detect_double_click_midi(App &app, float x, float y);
 void mouse_button_callback(GLFWwindow *window, int button, int action,
                            int mods);
 
+void window_refresh_callback(GLFWwindow *window);
+
 void seek_to_x(App &app, float x);
 
 double snap_time_to_grid(App &app, double seconds);

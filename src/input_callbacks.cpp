@@ -3,6 +3,15 @@
 namespace nw {
 namespace app {
 
+void window_refresh_callback(GLFWwindow *window) {
+    App *app = app_from_window(window);
+    if (!app) return;
+    /* The window manager can invalidate the contents when the window is
+     * unmapped and remapped (e.g. on a workspace switch). Idle frames are
+     * skipped otherwise, so request one repaint without a mouse event. */
+    app->ui_events_pending = true;
+}
+
 void mouse_button_callback(GLFWwindow *window, int button, int action,
                            int mods) {
     (void)mods;
