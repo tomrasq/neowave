@@ -1,5 +1,6 @@
 *.o
 *.d
+*.nw/
 neowave
 __pycache__/
 .DS_Store
