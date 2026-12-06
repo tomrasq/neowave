@@ -5,6 +5,10 @@ retained OpenGL UI is written in C++17; the real-time audio core and MIDI batch
 helpers are C11. It builds a typed project model with legacy JSON/WAV
 compatibility and renders it through a lock-free audio snapshot bridge.
 
+How it looks like:
+
+![neowave screenshot](assets/neowave-screenshot-20261206.png)
+
 ## Features
 
 - Multitrack playback and recording over JACK (PipeWire's JACK implementation
