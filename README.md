@@ -1,9 +1,13 @@
 # Neowave
 
-A multitrack audio editor / DAW, successor to [Wavetown](../wavetown). The
-retained OpenGL UI is written in C++17; the real-time audio core and MIDI batch
-helpers are C11. It builds a typed project model with legacy JSON/WAV
-compatibility and renders it through a lock-free audio snapshot bridge.
+A multitrack audio editor / DAW for Linux (jack or pipewire-jack), successor to [Wavetown](../wavetown). The
+retained OpenGL UI is written in C++17; the real-time audio core and MIDI batch helpers are C11.
+
+It supports LV2 plugins and provide a custom protocol extension to support
+exclusive features like choosing UI presentation for controls (knobs, sliders, etc.)
+
+Visit [neowave-plugins](github.com/tomrasq/neowave-plugins) where you'll find a collection
+of basic plugins I've created myself to improve Neowave's experience.
 
 How it looks like:
 
@@ -34,8 +38,9 @@ See `docs/ARCHITECTURE.md` for the module layout and data flow,
 ## Building
 
 Requires gcc/g++, GLFW 3, OpenGL, JACK headers (`pkg-config jack`), and the LV2
-host stack (`lilv-0 serd-0 sord-0 sratom-0 zix-0`). A JACK daemon must be
-running for live audio; otherwise the app falls back to the manual render
+host stack (`lilv-0 serd-0 sord-0 sratom-0 zix-0`).
+
+A JACK daemon must be running for live audio; otherwise the app falls back to the manual render
 backend. The Makefile links directly with `-lglfw` because `pkg-config glfw3`
 is not available in this environment.
 
@@ -48,8 +53,9 @@ The executable opens at 1680x940 with an empty project. It resizes down to
 640x360 and rebuilds the cached arrangement layer on resize. Fonts, icons and
 metronome samples are found through `NW_ASSET_DIR`, the compiled-in asset path,
 or an `assets/` directory next to the executable; the process working directory
-does not matter. File-browser bookmarks are stored in
-`~/.config/neowave/settings.ini` and are created on first use.
+does not matter.
+
+File-browser bookmarks are stored in `~/.config/neowave/settings.ini` and are created on first use.
 
 ## Shortcuts
 
